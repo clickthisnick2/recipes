@@ -5068,6 +5068,15 @@ export const i = {
         },
     }),
 
+    // USDA Foundation Foods FDC 2646172: beef, ribeye steak, boneless, choice, raw.
+    // Scaled from per 100 g to 1 ounce (28.3495 g). Energy is the record's 260 kcal/100 g.
+    ribeyeSteak: ingredientFactory('Ribeye Steak', {
+        isMeatProduct: true,
+        nutrition: {
+            [u.ounce.name]: { servings: 1, servingSize: 1, calories: 73.71, fat: 5.68, saturatedFat: 2.26, transFat: 0.28, cholesterol: 17.76, carbs: 0, sodium: 12.06, sugar: 0, protein: 5.31, fiber: 0 },
+        },
+    }),
+
 };
 
 // RECIPES
@@ -5662,6 +5671,54 @@ registerGroup('Dinner', [
         s(Timer.gate('Are the sausages at least 165°F in the center?', 2, 'm', { ingredients: [SAUSAGES], equipment: [pan.name] }));
         s(instruction('Remove the lid and rest the sausages 5 minutes before serving', { equipment: [pan.name], ingredients: [SAUSAGES] }));
         s(Timer.set(5, 'm', 'Rest before serving', { equipment: [pan.name], ingredients: [SAUSAGES] }));
+
+        return steps;
+    })()),
+
+    // One ~1-inch steak. Salt ahead or at the last second, sear hotter than the
+    // 2-minute 350°F default, then pull 5°F under the finished temperature.
+    createRecipe('nuwave-ribeye-steak', 'Ribeye Steak (NuWave)', (() => {
+        const pan = e.pan();
+        const board = e.cuttingBoard();
+        const knife = e.knife();
+        const STEAK = i.ribeyeSteak(12, u.ounce);
+        const SALT = i.seaSalt(0.5, u.tsp);
+        const OIL = i.avocadoOil(1, u.spray);
+        const BUTTER = i.saltedButter(1, u.tbsp);
+        const GARLIC = i.garlicClove(1, u.unit);
+        const THYME = i.thyme(0.5, u.tsp);
+        /** @type {Step[]} */
+        const steps = [];
+        /** @param {...Step} newSteps */
+        const s = (...newSteps) => steps.push(...newSteps);
+
+        s(info(`One about 1-inch steak (${formatIngredient(STEAK)}). Pat it dry and salt it about 45 minutes ahead, or right before cooking. Salting in between leaves the surface wet. Preheat the NuWave pan hotter than the usual 350°F and sear in a little high-smoke-point oil. Pull about 5°F early: 125°F for medium-rare (finishes near 130°F after the rest) or 135°F for medium (finishes near 140°F). USDA recommends 145°F and a 3-minute rest for whole cuts of beef.`));
+        s(prep(`Pat ${formatIngredient(STEAK)} dry. Salt it with ${formatIngredient(SALT)} about 45 minutes ahead, or right before cooking`, {
+            ingredients: [STEAK, SALT],
+        }));
+        s(pan.preheat(450));
+        s(pan.addOil(OIL, 'a thin film of high-smoke-point oil'));
+        s(pan.add([[STEAK, 'about 1 inch thick, in the pan']]));
+        s(pan.cook('Sear the first side, uncovered', time.minutes(4), 450));
+        s(pan.flip());
+        s(pan.cook('Sear the second side, flipping if a spot gets too dark', time.minutes(3), 450));
+        s(pan.setTemp(300));
+        s(pan.add([
+            [BUTTER, 'optional'],
+            [GARLIC, 'smashed, optional'],
+            [THYME, 'optional'],
+        ], 'last minute, off the high sear'));
+        s(pan.cook('Baste, spooning the butter over the steak', time.minutes(1), 300));
+        s(Timer.gate('Is the center 125°F for medium-rare or 135°F for medium?', 1, 'm', {
+            equipment: [pan.name], ingredients: [STEAK],
+        }));
+        s(instruction(`Move ${formatIngredient(STEAK)} off the heat`, {
+            equipment: [pan.name], ingredients: [STEAK],
+        }));
+        s(Timer.set(5, 'm', 'Rest before slicing', { equipment: [pan.name], ingredients: [STEAK] }));
+        s(instruction(`Slice ${formatIngredient(STEAK)} against the grain`, {
+            equipment: [board.name, knife.name], ingredients: [STEAK],
+        }));
 
         return steps;
     })()),

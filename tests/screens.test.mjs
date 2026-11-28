@@ -84,6 +84,18 @@ test('the recipe screens render from the select list through cooking', async () 
     assert.equal(sausagePreheat.querySelector('.timer-duration-badge').textContent, '2m');
 
     startOver();
+    document.querySelector('[data-testid="recipe-nuwave-ribeye-steak"]').click();
+    open('start-cooking');
+    const ribeyePreheat = [...document.querySelectorAll('.panel')].find((panel) =>
+        panel.textContent.includes('Preheat Nuwave pan to 450°'),
+    );
+    assert.equal(ribeyePreheat.querySelector('.timer-duration-badge').textContent, '2m');
+    const ribeye = document.body.textContent;
+    assert.match(ribeye, /125°F for medium-rare or 135°F for medium/);
+    assert.match(ribeye, /Rest before slicing/);
+    assert.match(ribeye, /against the grain/);
+
+    startOver();
     document.querySelector('[data-testid="recipe-steakhouse-roasted-vegetables"]').click();
     open('start-cooking');
     const ovenPreheat = [...document.querySelectorAll('.panel')].find((panel) =>
