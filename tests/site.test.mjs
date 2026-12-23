@@ -17,6 +17,7 @@ import {
     cheapestListing,
     convertUnits,
     convertWithDensity,
+    donenessTemps,
     formatIngredient,
     i,
     normalizeInventory,
@@ -29,6 +30,16 @@ import {
 const require = createRequire(import.meta.url);
 const { requestPath, resolveSafePath } = require('../scripts/static-path.js');
 const root = resolve('fixtures-root');
+
+test('doneness targets match the meat temperature chart', () => {
+    const chart = readFileSync(new URL('../meatTemp.html', import.meta.url), 'utf8');
+    assert.match(chart, /<th scope="row">Chicken<\/th>\s*<td>165&#8457;/);
+    assert.match(chart, /<th scope="row">Chicken thighs<\/th>\s*<td>175&#8457;/);
+    assert.match(chart, /<th scope="row">Pork shoulder<\/th>\s*<td>195&#8457; - 205&#8457;/);
+    assert.equal(donenessTemps.chicken, '165°F');
+    assert.equal(donenessTemps.chickenThighs, '175°F');
+    assert.equal(donenessTemps.porkShoulder, '195–205°F');
+});
 
 test('gallon math follows the chart instead of drifting constants', () => {
     assert.equal(gallonsDrank(3.78, 0).gallons, 1);
@@ -190,7 +201,10 @@ test('static pages keep the fixes agents and the calculators rely on', () => {
     assert.match(index, /<title>Kitchen tools \| Recipes<\/title>/);
     assert.equal(index.match(/<h1>/g).length, 1);
     assert.match(index, /tracker\.html/);
-    assert.match(water, /toolname="calculate-gallons"/);
+    assert.match(water, /name: 'calculate-gallons'/);
+    assert.doesNotMatch(water, /toolname=/);
+    assert.match(tracker, /name: 'build-custom-food'/);
+    assert.doesNotMatch(tracker, /toolname=/);
     assert.match(readFileSync(resolve('src/file.js'), 'utf8'), /name: 'search-recipes'/);
 });
 
