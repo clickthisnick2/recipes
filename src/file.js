@@ -1,4 +1,26 @@
 import { registerAgentTools } from './webmcp.js';
+import {
+    TRACKER_NUTRIENTS,
+    TRACKER_URL_TEMPLATE,
+    customFoodRecord,
+    filterTrackerMenu,
+    parseTrackerQuantity,
+    readTrackerCalorieTarget,
+    resolveTrackerFood,
+    resolveTrackerLoad,
+    serializeTrackerItems,
+    stepTrackerQuantity,
+    sumSelectedNutrition,
+    trackerItemsUrl,
+    trackerMacroShares,
+    trackerShareUrl,
+    trackerStorage,
+    trackerTotalsForItems,
+    trackerUnknownNotice,
+    writeTrackerCalorieTarget,
+    writeTrackerItemsSearch,
+    writeTrackerSelection,
+} from './site-logic.js';
 
 // RECIPE SYSTEM
 // Single-file architecture optimized for readability and AI context
@@ -118,6 +140,7 @@ export function cheapestListing(product) {
  * @property {NutritionLabel} [nutrition]
  * @property {Product[]} [products]
  * @property {string} [defaultBrand]
+ * @property {string} [defaultVariant]
  * @property {boolean} [isMeatProduct]
  * @property {boolean} [requiresDateLabel]
  * @property {IngredientConversions} [conversions]
@@ -142,6 +165,10 @@ export function cheapestListing(product) {
  * @property {boolean} [prep]
  * @property {boolean} [prepOnly]
  * @property {string} [linkRecipeId] info steps only: renders a clickable link to another recipe
+ * @property {string} [doneness] gate only: a key of donenessTemps. The question marks where the target goes.
+ * @property {string} [href] page linked from the step. Doneness gates point at meatTemp.html.
+ * @property {number} [temperature] NuWave pan heat steps: the temperature (°F) or heat level set
+ * @property {NuwaveWattage} [wattage] NuWave pan heat steps: the wattage set alongside the temperature
  * @property {(...steps: Step[]) => Step} waitFor
  * @property {(...steps: Step[]) => Step} startWhen
  */
@@ -308,6 +335,16 @@ const nutritionExclusions = /** @type {Map<string, Set<Ingredient>>} */ (new Map
 const nutritionRecipeExclusions = /** @type {Set<string>} */ (new Set());
 const nutritionExpanded   = /** @type {Set<string>} */ (new Set());
 let nutritionAddRecipeQuery = '';
+/** @type {Record<string, number>} */
+let trackerSelected = {};
+/** @type {string[]} */
+let trackerUnknown = [];
+let trackerFromUrl = false;
+let trackerQuery = '';
+let trackerCategory = 'all';
+let trackerLoaded = false;
+/** @type {Record<string, number> | null} */
+let trackerCleared = null;
 /**
  * @param {string} recipeId
  * @returns {Set<Ingredient>}
@@ -553,6 +590,7 @@ export const Timer = {
     /**
      * Asks `question` immediately. "No" cooks for `retryAmount retryUnit` (with an alarm at
      * the end) and re-asks; "Yes" completes the step. Loops until answered "Yes".
+     * Pass `doneness` to fill the temp mark from donenessTemps and link meatTemp.html.
      * @param {string} question
      * @param {number} retryAmount
      * @param {'s' | 'm' | 'h'} retryUnit
@@ -560,9 +598,38 @@ export const Timer = {
      * @returns {Step}
      */
     gate: (question, retryAmount, retryUnit, opts = {}) => {
-        return createStep({ type: 'gate', text: question, durationSeconds: toSeconds(retryAmount, retryUnit), ...opts });
+        const text = opts.doneness ? donenessText(question, opts.doneness) : question;
+        return createStep({
+            type: 'gate',
+            durationSeconds: toSeconds(retryAmount, retryUnit),
+            ...opts,
+            text,
+            ...(opts.doneness ? { href: MEAT_TEMP_HREF } : {}),
+        });
     },
 };
+
+/** Internal temperatures a doneness gate can cite. Keep these in step with meatTemp.html. */
+export const donenessTemps = {
+    chicken: '165°F',
+    chickenThighs: '175°F',
+    porkShoulder: '195–205°F',
+};
+
+const MEAT_TEMP_HREF = 'meatTemp.html';
+const TEMP_MARK = '{temp}';
+
+/**
+ * @param {string} question
+ * @param {string} key
+ * @returns {string}
+ */
+function donenessText(question, key) {
+    const temp = /** @type {Record<string, string | undefined>} */ (donenessTemps)[key];
+    if (temp === undefined) throw new Error(`Unknown doneness target: ${key}`);
+    if (!question.includes(TEMP_MARK)) throw new Error(`Doneness gate is missing ${TEMP_MARK}: ${question}`);
+    return question.split(TEMP_MARK).join(temp);
+}
 
 /**
  * @param {string} equipmentName
@@ -585,20 +652,81 @@ export function info(text, opts = {}) {
     return createStep({ type: 'info', text, ...opts });
 }
 
+/** Local calendar date, e.g. "Sat, Nov 28, 2026". @param {Date} [now] @returns {string} */
+export function formatTodayDate(now = new Date()) {
+    return now.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+/**
+ * Local calendar day shifted by months, then days. A short month clamps to its last day
+ * so Jan 31 plus one month stays in February.
+ * @param {Date} now
+ * @param {number} days
+ * @param {number} months
+ * @returns {Date}
+ */
+function calendarDate(now, days, months) {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (months) {
+        const day = date.getDate();
+        date.setDate(1);
+        date.setMonth(date.getMonth() + months);
+        const last = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+        date.setDate(Math.min(day, last));
+    }
+    if (days) date.setDate(date.getDate() + days);
+    return date;
+}
+
+/**
+ * Sharpie line for a batch. `days` is fridge life (the recipe's perishableDays).
+ * `freezerMonths` adds the freezer date. Read from the viewer's local calendar.
+ * @param {number} days
+ * @param {{ freezerMonths?: number, now?: Date }} [opts]
+ * @returns {string}
+ */
+export function formatUseByLabel(days, opts = {}) {
+    const now = opts.now ?? new Date();
+    const made = formatTodayDate(now);
+    const fridge = formatTodayDate(calendarDate(now, days, 0));
+    if (!opts.freezerMonths) return `Label: made ${made}, use by ${fridge}`;
+    const frozen = formatTodayDate(calendarDate(now, 0, opts.freezerMonths));
+    return `Label: made ${made}, use by ${fridge} in the fridge or ${frozen} in the freezer`;
+}
+
+/**
+ * Step text read when the step is shown, not when the recipe is defined.
+ * @param {() => string} read
+ * @returns {Step}
+ */
+function labelStep(read) {
+    const step = instruction('');
+    Object.defineProperty(step, 'text', { enumerable: true, get: read });
+    return step;
+}
+
 /**
  * @param {Ingredient[]} ingredients
  * @param {Record<string, string>} [customTexts]
  * @returns {Step[]}
  */
-export function generateCleanupLabels(
-    ingredients,
-    customTexts
-) {
-    return ingredients
-        .filter(ing => ing.requiresDateLabel)
-        .map(ing => instruction(
-            customTexts?.[ing.name] ?? `Write today's date on the ${ing.name} bottle with a Sharpie`
-        ));
+export function generateCleanupLabels(ingredients, customTexts) {
+    return ingredients.filter(ing => ing.requiresDateLabel).map(ing => {
+        const text = customTexts?.[ing.name];
+        if (text !== undefined) return instruction(text);
+        // Read at view time, in the viewer's local time zone.
+        return labelStep(() => `Write today's date: ${formatTodayDate()} on the ${ing.name} bottle with a Sharpie`);
+    });
+}
+
+/**
+ * Sharpie use-by label for a recipe with perishableDays. Place it after portioning.
+ * @param {number} days
+ * @param {{ freezerMonths?: number }} [opts]
+ * @returns {Step}
+ */
+export function useByLabel(days, opts = {}) {
+    return labelStep(() => formatUseByLabel(days, opts));
 }
 
 // EQUIPMENT
@@ -942,6 +1070,43 @@ class Equipment {
     }
 }
 
+/**
+ * Wattage level of the NuWave induction pan. It has three levels: 700, 900, and 1500 watts.
+ * @typedef {700 | 900 | 1500} NuwaveWattage
+ */
+
+/** The wattage levels the NuWave pan supports. */
+export const NUWAVE_WATTAGES = /** @type {readonly NuwaveWattage[]} */ ([700, 900, 1500]);
+
+/** Wattage used when a NuWave pan heat step leaves the wattage out. Nicholas's usual setting. */
+export const DEFAULT_NUWAVE_WATTAGE = /** @type {NuwaveWattage} */ (700);
+
+/**
+ * @param {NuwaveWattage | undefined} wattage
+ * @param {string} method
+ * @returns {NuwaveWattage}
+ */
+function resolveNuwaveWattage(wattage, method) {
+    if (wattage === undefined) return DEFAULT_NUWAVE_WATTAGE;
+    if (!NUWAVE_WATTAGES.includes(wattage)) {
+        throw new Error('NuWave pan ' + method + '(): wattage must be 700, 900, or 1500, got ' + String(wattage));
+    }
+    return wattage;
+}
+
+/**
+ * Records the heat setting on a NuWave pan step so the temperature and wattage stay together.
+ * @param {Step} step
+ * @param {number | undefined} temperature
+ * @param {NuwaveWattage} wattage
+ * @returns {Step}
+ */
+function tagNuwaveHeat(step, temperature, wattage) {
+    if (temperature !== undefined) step.temperature = temperature;
+    step.wattage = wattage;
+    return step;
+}
+
 // The one stovetop pan. Every recipe pan is this NuWave induction pan.
 // A label overrides the displayed name (granola's 8×8, the panko pan, the test pan)
 // without changing preheat timings. Instances stay separate so contents and the
@@ -951,12 +1116,85 @@ class Pan extends Equipment {
     constructor(label) { super('Nuwave pan', label); }
 
     /**
+     * Wattage set by the last preheat/setTemp/cook call. Undefined until one runs.
+     * @type {NuwaveWattage | undefined}
+     */
+    _wattage;
+
+    /** @returns {NuwaveWattage | undefined} */
+    get wattage() { return this._wattage; }
+
+    /**
+     * Every heat setting records a temperature and a wattage. Omitting the wattage uses
+     * DEFAULT_NUWAVE_WATTAGE (700); scripts/validate-recipes.js requires recipes to pass it explicitly.
      * @param {number} temperature
+     * @param {NuwaveWattage} [wattage]
      * @returns {Step}
      */
-    preheat(temperature) {
+    preheat(temperature, wattage) {
+        const w = resolveNuwaveWattage(wattage, 'preheat');
         this._targetTemp = temperature;
-        return timerStep(`Preheat ${this.name} to ${temperature}°`, time.minutes(2), { equipment: [this.name] });
+        this._wattage = w;
+        return tagNuwaveHeat(
+            timerStep('Preheat ' + this.name + ' to ' + temperature + '° (' + w + 'W)', time.minutes(2), { equipment: [this.name] }),
+            temperature,
+            w,
+        );
+    }
+
+    /**
+     * @param {number} temperature
+     * @param {NuwaveWattage} [wattage]
+     * @returns {Step}
+     */
+    setTemp(temperature, wattage) {
+        const w = resolveNuwaveWattage(wattage, 'setTemp');
+        this._targetTemp = temperature;
+        this._wattage = w;
+        return tagNuwaveHeat(
+            createStep({
+                type: 'instruction',
+                text: 'Set ' + this.name + ' to ' + temperature + '° (' + w + 'W)',
+                equipment: [this.name],
+            }),
+            temperature,
+            w,
+        );
+    }
+
+    /**
+     * @param {string} label
+     * @param {number} durationSeconds
+     * @param {number} [temperature]
+     * @param {NuwaveWattage | Equipment[]} [wattage] 700, 900, or 1500 (the Equipment[] form is the
+     *   base class's extraEquipment, kept so Pan stays assignable to Equipment; wattage then defaults to 700)
+     * @param {Equipment[]} [extraEquipment]
+     * @returns {Step}
+     */
+    cook(label, durationSeconds, temperature, wattage, extraEquipment = []) {
+        if (Array.isArray(wattage)) {
+            extraEquipment = wattage;
+            wattage = undefined;
+        }
+        const w = resolveNuwaveWattage(wattage, 'cook');
+        this._wattage = w;
+        const step = super.cook(label, durationSeconds, temperature, extraEquipment);
+        if (temperature !== undefined) step.text = label + ' (' + temperature + '°, ' + w + 'W)';
+        return tagNuwaveHeat(step, temperature, w);
+    }
+
+    /**
+     * Shows the wattage the pan was last set to next to the pan temperature.
+     * @param {Ingredient} [oil]
+     * @param {number} [overrideSeconds]
+     * @returns {Step}
+     */
+    heatUp(oil, overrideSeconds) {
+        const step = super.heatUp(oil, overrideSeconds);
+        const w = this._wattage ?? DEFAULT_NUWAVE_WATTAGE;
+        const suffix = String(this.targetTemp ?? 325) + '° pan)';
+        if (step.text.endsWith(suffix)) step.text = step.text.slice(0, -1) + ', ' + w + 'W)';
+        return tagNuwaveHeat(step, this.targetTemp ?? 325, w);
     }
 }
 
@@ -1175,6 +1413,7 @@ export function getServings(recipeId) {
     return state.selectedRecipeIds.filter(id => id === recipeId).length;
 }
 
+
 /**
  * Recipes matching a name query, in catalog order.
  * An empty query lists the catalog and hides hidden recipes unless "Show hidden"
@@ -1333,7 +1572,7 @@ function buildShoppingList() {
         const servings = getServings(recipe.id);
         for (const ingredient of stepIngredients(recipe.steps)) {
             if (isComposite(ingredient)) continue;
-            const key      = `${ingredient.name}-${ingredient.unit?.name ?? ''}`;
+            const key      = `${ingredient.name}-${ingredient.unit?.name ?? ''}${ingredient.defaultVariant ?? ''}`;
             const addQty   = (ingredient.quantity ?? 0) * servings;
             const existing = combined.get(key);
             if (!existing) {
@@ -1391,7 +1630,7 @@ function saveInventory(inventory) {
  * @returns {string}
  */
 function inventoryKey(ingredient, byPackage) {
-    const base = `${ingredient.name}-${ingredient.unit?.name ?? ''}`;
+    const base = `${ingredient.name}-${ingredient.unit?.name ?? ''}${ingredient.defaultVariant ?? ''}`;
     return byPackage ? `${base}::pkg` : base;
 }
 
@@ -1444,6 +1683,8 @@ function isComposite(ing) {
 function selectedProduct(ing) {
     const ps = ing.products ?? [];
     if (ps.length === 0) return undefined;
+    const pinned = ing.defaultVariant ? ps.find(p => p.variant === ing.defaultVariant) : undefined;
+    if (pinned) return pinned;
     return ps.find(p => p.brand === ing.defaultBrand) ?? ps[0];
 }
 
@@ -1724,6 +1965,7 @@ function announce(message) {
 function screen(title) {
     const root = getElement('app');
     clear(root);
+    root.className = '';
     root.appendChild(h('h1', { text: title }));
     return root;
 }
@@ -1836,6 +2078,10 @@ function unlockAudioContext() {
 // SCREEN: SELECT
 function renderSelectScreen() {
     const root = screen('Recipes');
+    root.appendChild(h('button', {
+        class: 'nutrition-open-btn', testid: 'open-nutrition-tracker', text: 'Nutrition Tracker',
+        on: { click: () => navigateTo('nutrition') },
+    }));
     root.appendChild(h('search', {}, ...searchField('recipe-search', 'Search recipes', 'Recipe name', state.searchQuery, (value) => {
         state.searchQuery = value;
         renderRecipeList();
@@ -1984,9 +2230,14 @@ function appendAddIngredientButton(root) {
 function updateActionButtons() {
     const actions = getElement('actions');
     clear(actions);
-    if (state.selectedRecipeIds.length === 0) return;
-
     const selectedRecipes = getSelectedRecipes();
+    if (state.selectedRecipeIds.length === 0) {
+        actions.appendChild(h('button', {
+            class: 'action-btn action-btn-nutrition', testid: 'open-nutrition', text: '📊 Nutrition',
+            on: { click: () => navigateTo('nutrition') },
+        }));
+        return;
+    }
     const hasPrep     = selectedRecipes.some(r => [...walkSteps(r.steps)].some(s => s.prep));
     const hasCookable = selectedRecipes.some(r => !r.adhoc);
     /**
@@ -2289,13 +2540,291 @@ function buildRecipeSuggestions(grand) {
     return results.sort((a, b) => b.score - a.score).slice(0, 3);
 }
 
+/** @param {any} food @param {string} key */
+function trackerNutrientValue(food, key) {
+    const raw = food?.[key];
+    const value = typeof raw === 'number' ? raw : Number(raw?.value);
+    return Number.isFinite(value) ? value : 0;
+}
+
+/** @param {number} quantity */
+function formatTrackerQty(quantity) {
+    return String(Math.round(quantity * 1000) / 1000);
+}
+
+function trackerMenuGroups() {
+    const catalog = trackerCatalog();
+    return [
+        { label: 'Staples', kind: 'staple', items: catalog.staples },
+        { label: 'Products', kind: 'product', items: catalog.products },
+        { label: 'Recipes', kind: 'recipe', items: catalog.recipes },
+    ];
+}
+
+/** @param {string} key @param {number} [quantity] */
+function addTrackerFood(key, quantity = 1) {
+    const food = resolveTrackerFood(trackerFoods(), key);
+    if (!food?.key) return;
+    trackerSelected[food.key] = (trackerSelected[food.key] || 0) + quantity;
+    persistTrackerSelection();
+    announce(`Added ${/** @type {any} */ (food).name ?? food.key}. Quantity ${formatTrackerQty(trackerSelected[food.key])}.`);
+    renderNutritionScreen();
+}
+
+/** @param {string} key @param {number} quantity */
+function setTrackerFoodQuantity(key, quantity) {
+    const food = resolveTrackerFood(trackerFoods(), key);
+    if (!food?.key) return;
+    if (!(quantity > 0)) delete trackerSelected[food.key];
+    else trackerSelected[food.key] = quantity;
+    persistTrackerSelection();
+    renderNutritionScreen();
+}
+
+/** @param {HTMLElement} root */
+function renderTrackerPanel(root) {
+    loadTrackerSelection();
+    const foods = trackerFoods();
+    const storage = trackerStorage();
+    const target = readTrackerCalorieTarget(storage);
+    const nutrients = TRACKER_NUTRIENTS.map(([key]) => key);
+    const totals = /** @type {Record<string, number>} */ (sumSelectedNutrition(foods, trackerSelected, nutrients));
+    const remaining = target - totals.calories;
+    const shares = trackerMacroShares(totals);
+    const summary = h('section', { class: 'tracker-summary', attrs: { 'aria-labelledby': 'tracker-summary-title' } },
+        h('h2', { id: 'tracker-summary-title', text: 'Daily nutrition' }),
+        h('p', { class: 'tracker-kcal', testid: 'tracker-calories', text: `${Math.round(totals.calories)} kcal eaten` }),
+        h('p', { class: remaining < 0 ? 'tracker-remaining over' : 'tracker-remaining', text: remaining < 0 ? `${Math.round(-remaining)} kcal over` : `${Math.round(remaining)} kcal left` }),
+        h('label', { class: 'search-label', htmlFor: 'tracker-calorie-target', text: 'Daily calorie target' }),
+        h('input', {
+            id: 'tracker-calorie-target', type: 'number', min: '1', step: '1', inputmode: 'numeric',
+            class: 'search-input tracker-target', testid: 'tracker-calorie-target', value: String(target),
+            on: {
+                change: (ev) => {
+                    const value = Number((/** @type {HTMLInputElement} */ (ev.target)).value);
+                    if (value > 0) writeTrackerCalorieTarget(storage, value);
+                    renderNutritionScreen();
+                },
+            },
+        }),
+        h('progress', {
+            class: 'tracker-progress', testid: 'tracker-progress', max: String(target),
+            value: String(Math.min(totals.calories, target)),
+            attrs: { 'aria-label': `Calories ${Math.round(totals.calories)} of ${target}` },
+        }),
+        h('p', { class: 'muted-note', text: `Target ${target.toLocaleString('en-US')} kcal` }),
+    );
+    for (const [key, label] of [['protein', 'Protein'], ['carbs', 'Carbs'], ['total_fat', 'Fat']]) {
+        const grams = totals[key] || 0;
+        const share = key === 'total_fat' ? shares.fat : key === 'protein' ? shares.protein : shares.carbs;
+        summary.append(
+            h('div', { class: 'tracker-macro' },
+                h('span', { text: `${label} ${Math.round(grams * 10) / 10} g · ${share.pct}%` }),
+                h('progress', { max: '100', value: String(share.pct), attrs: { 'aria-label': `${label} ${share.pct} percent of macro calories` } }),
+            ),
+        );
+    }
+    summary.append(h('p', { class: 'tracker-secondary', text: `Fiber ${Math.round(totals.fiber * 10) / 10} g · Sugar ${Math.round(totals.sugar * 10) / 10} g · Sodium ${Math.round(totals.sodium)} mg · Sat fat ${Math.round(totals.saturated_fat * 10) / 10} g` }));
+    if (trackerFromUrl) summary.append(h('p', { class: 'tracker-url-note', testid: 'tracker-from-url', text: 'Loaded from a shared link.' }));
+    if (trackerUnknown.length) summary.append(h('p', { class: 'tracker-notice', testid: 'tracker-unknown', text: trackerUnknownNotice(trackerUnknown) }));
+    root.appendChild(summary);
+
+    const log = h('section', { class: 'tracker-log', attrs: { 'aria-labelledby': 'tracker-log-title' } },
+        h('h2', { id: 'tracker-log-title', text: 'Food log' }),
+    );
+    const keys = Object.keys(trackerSelected);
+    if (!keys.length) log.append(h('p', { class: 'empty', text: 'No foods logged yet. Search above to add one.' }));
+    keys.forEach((key) => {
+        const food = foods[key];
+        if (!food) return;
+        const quantity = trackerSelected[key];
+        const row = h('div', { class: 'tracker-item' },
+            h('div', { class: 'tracker-item-info' },
+                h('span', { class: 'tracker-item-name', text: food.name }),
+                h('span', { class: 'tracker-item-sub', text: `${Math.round(trackerNutrientValue(food, 'calories') * quantity)} kcal · P ${Math.round(trackerNutrientValue(food, 'protein') * quantity * 10) / 10} · C ${Math.round(trackerNutrientValue(food, 'carbs') * quantity * 10) / 10} · F ${Math.round(trackerNutrientValue(food, 'total_fat') * quantity * 10) / 10}` }),
+            ),
+            h('div', { class: 'tracker-qty' },
+                h('button', { class: 'nutrition-serving-btn', text: '−', testid: `tracker-minus-${key}`, on: { click: () => setTrackerFoodQuantity(key, stepTrackerQuantity(quantity, -0.5)) } }, srOnly(`Decrease ${food.name}`)),
+                h('input', {
+                    class: 'tracker-qty-input', type: 'text', value: formatTrackerQty(quantity),
+                    attrs: { inputmode: 'decimal', 'aria-label': `Quantity of ${food.name}` },
+                    on: {
+                        change: (ev) => {
+                            const parsed = parseTrackerQuantity((/** @type {HTMLInputElement} */ (ev.target)).value);
+                            if (parsed === null) {
+                                announce('Enter a quantity like 0.5 or 1.5.');
+                                return renderNutritionScreen();
+                            }
+                            setTrackerFoodQuantity(key, parsed);
+                        },
+                    },
+                }),
+                h('button', { class: 'nutrition-serving-btn', text: '+', testid: `tracker-plus-${key}`, on: { click: () => setTrackerFoodQuantity(key, stepTrackerQuantity(quantity, 0.5)) } }, srOnly(`Increase ${food.name}`)),
+                h('button', { class: 'tracker-remove', text: 'Remove', on: { click: () => setTrackerFoodQuantity(key, 0) } }, srOnly(food.name)),
+            ),
+        );
+        log.append(row);
+    });
+    const clearDialog = h('dialog', { id: 'tracker-clear-dialog', class: 'tracker-dialog', attrs: { 'aria-labelledby': 'tracker-clear-title', closedby: 'any' } },
+        h('h2', { id: 'tracker-clear-title', text: 'Clear the food log?' }),
+        h('p', { text: 'This removes every logged food from today.' }),
+        h('form', { attrs: { method: 'dialog' } },
+            h('button', { text: 'Keep log', attrs: { value: 'cancel', autofocus: '' } }),
+            h('button', { class: 'tracker-clear-confirm', text: 'Clear log', attrs: { value: 'clear' } }),
+        ),
+    );
+    clearDialog.addEventListener('close', () => {
+        if (clearDialog.returnValue === 'clear') {
+            trackerCleared = { ...trackerSelected };
+            trackerSelected = {};
+            persistTrackerSelection();
+            announce('Cleared the food log.');
+            renderNutritionScreen();
+        }
+        clearDialog.returnValue = '';
+    });
+    const copyStatus = h('p', { class: 'status', testid: 'copy-link-status', attrs: { role: 'status' } });
+    log.append(
+        h('div', { class: 'tracker-actions' },
+            h('button', {
+                testid: 'clear-tracker', text: 'Clear',
+                on: {
+                    click: () => {
+                        if (!Object.keys(trackerSelected).length) return;
+                        if (typeof clearDialog.showModal === 'function') clearDialog.showModal();
+                        else if (window.confirm('Clear the food log?')) {
+                            trackerCleared = { ...trackerSelected };
+                            trackerSelected = {};
+                            persistTrackerSelection();
+                            renderNutritionScreen();
+                        }
+                    },
+                },
+            }),
+            h('button', {
+                testid: 'copy-tracker-link', text: 'Copy Link',
+                on: {
+                    click: async () => {
+                        try {
+                            await navigator.clipboard.writeText(trackerShareUrl(location.href, trackerSelected));
+                            copyStatus.textContent = 'Copied!';
+                        } catch {
+                            copyStatus.textContent = 'Copy failed';
+                        }
+                    },
+                },
+            }),
+            trackerCleared && h('button', {
+                testid: 'undo-clear-tracker', text: 'Undo clear',
+                on: {
+                    click: () => {
+                        trackerSelected = { ...trackerCleared };
+                        trackerCleared = null;
+                        persistTrackerSelection();
+                        renderNutritionScreen();
+                    },
+                },
+            }),
+        ),
+        copyStatus,
+        clearDialog,
+    );
+    const search = h('search', { class: 'tracker-search' },
+        h('h2', { text: 'Add food' }),
+        ...searchField('food-search', 'Search foods', 'Name, brand, or ingredient', trackerQuery, (value) => {
+            trackerQuery = value;
+            renderTrackerResults();
+        }),
+    );
+    const filters = h('div', { class: 'tracker-filters', attrs: { role: 'group', 'aria-label': 'Food type' } });
+    for (const [id, label] of [['all', 'All'], ['recipe', 'Recipes'], ['product', 'Products'], ['staple', 'Staples']]) {
+        filters.append(h('button', {
+            class: trackerCategory === id ? 'tracker-filter selected' : 'tracker-filter',
+            text: label, testid: `tracker-filter-${id}`,
+            attrs: { 'aria-pressed': trackerCategory === id ? 'true' : 'false' },
+            on: { click: () => { trackerCategory = id; renderNutritionScreen(); } },
+        }));
+    }
+    search.append(filters, h('div', { id: 'tracker-results' }));
+    if (!keys.length) root.append(search, log);
+    else root.append(log, search);
+    renderTrackerResults();
+
+    const custom = h('details', { class: 'tracker-custom', id: 'custom' },
+        h('summary', { text: 'Add custom food JSON' }),
+        h('p', { text: 'Copy this JSON and manually add it to your foods list in your app repo.' }),
+    );
+    const form = h('form', { id: 'custom-form' });
+    form.append(
+        h('label', { htmlFor: 'custom-name', text: 'Food name' }),
+        h('input', { id: 'custom-name', name: 'name', type: 'text', required: true, maxlength: 80, testid: 'custom-name' }),
+    );
+    TRACKER_NUTRIENTS.forEach(([key, label]) => {
+        form.append(
+            h('label', { htmlFor: `nutrient-${key}`, text: label }),
+            h('input', { id: `nutrient-${key}`, name: key, type: 'number', min: '0', step: 'any', required: true, testid: `nutrient-${key}` }),
+        );
+    });
+    const jsonBox = h('textarea', { id: 'custom-food-json', readonly: true, testid: 'custom-food-json' });
+    form.append(h('button', { type: 'submit', testid: 'build-custom-food', text: 'Build JSON' }));
+    form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        /** @type {Record<string, number>} */
+        const values = {};
+        TRACKER_NUTRIENTS.forEach(([key]) => { values[key] = Number(/** @type {HTMLInputElement} */ (form.elements.namedItem(key))?.value); });
+        const built = customFoodRecord(/** @type {HTMLInputElement} */ (form.elements.namedItem('name'))?.value, values);
+        jsonBox.value = built.ok && built.record ? JSON.stringify({ [built.record.key]: built.record.entry }, null, 2) : built.errors[0];
+    });
+    custom.append(form, jsonBox, h('button', {
+        testid: 'copy-custom-food', text: 'Copy JSON',
+        on: {
+            click: async () => {
+                try { await navigator.clipboard.writeText(jsonBox.value); announce('Copied'); }
+                catch { announce('Copy failed'); }
+            },
+        },
+    }));
+    root.appendChild(custom);
+}
+
+function renderTrackerResults() {
+    const root = document.getElementById('tracker-results');
+    if (!root) return;
+    clear(root);
+    const foods = trackerFoods();
+    const matched = filterTrackerMenu(trackerMenuGroups(), trackerQuery, trackerCategory).flatMap((/** @type {any} */ group) => group.items);
+    const shown = matched.slice(0, 12);
+    if (!shown.length) {
+        root.append(h('p', { class: 'empty', text: 'No matching foods.' }));
+        return;
+    }
+    shown.forEach((/** @type {any} */ item) => {
+        const food = foods[item.key];
+        const logged = trackerSelected[food.key] || 0;
+        root.append(h('div', { class: 'tracker-result' },
+            h('div', { class: 'tracker-item-info' },
+                h('span', { class: 'tracker-item-name', text: food.name }),
+                h('span', { class: 'tracker-item-sub', text: `${food.serving} · ${food.calories.value} kcal · P ${food.protein.value} · C ${food.carbs.value} · F ${food.total_fat.value}${logged ? ` · logged ×${formatTrackerQty(logged)}` : ''}` }),
+            ),
+            h('button', {
+                class: 'suggestion-add-btn', text: logged ? '+1' : '+ Add', testid: `tracker-add-${food.key}`,
+                on: { click: () => addTrackerFood(food.key) },
+            }, srOnly(food.name)),
+        ));
+    });
+    if (matched.length > shown.length) root.append(h('p', { class: 'suggestion-more-hint', text: `+${matched.length - shown.length} more - refine your search` }));
+}
+
 // SCREEN: NUTRITION
 function renderNutritionScreen() {
     const root = screen('Nutrition');
+    root.classList.add('nutrition-screen');
+    renderTrackerPanel(root);
     const recipes = getSelectedRecipes();
 
     if (recipes.length === 0) {
-        root.append(h('p', { class: 'empty', text: 'No recipes selected.' }), createStartOverButton());
+        appendAddIngredientButton(root);
+        root.append(createStartOverButton());
         return;
     }
 
@@ -3040,7 +3569,40 @@ const SCREEN_TITLES = {
 function navigateTo(screen) {
     state.screen = screen;
     if (typeof document !== 'undefined') document.title = SCREEN_TITLES[screen];
+    syncTrackerLocation();
     render();
+}
+
+function trackerHashWantsOpen() {
+    const hash = typeof location === 'undefined' ? '' : location.hash;
+    return hash === '#nutrition' || hash === '#tracker' || hash === '#custom';
+}
+
+function syncTrackerLocation() {
+    if (typeof history === 'undefined' || typeof history.replaceState !== 'function' || typeof location === 'undefined') return;
+    const hash = state.screen === 'nutrition' ? (location.hash === '#custom' ? '#custom' : '#nutrition') : trackerHashWantsOpen() ? '' : location.hash;
+    const next = `${location.pathname}${writeTrackerItemsSearch(location.search, trackerSelected)}${hash || ''}`;
+    const current = `${location.pathname}${location.search}${location.hash}`;
+    if (next !== current) history.replaceState(null, '', next);
+}
+
+function loadTrackerSelection() {
+    if (trackerLoaded) return;
+    trackerLoaded = true;
+    const loaded = resolveTrackerLoad({
+        search: typeof location === 'undefined' ? '' : location.search,
+        storage: trackerStorage(),
+        foods: trackerFoods(),
+    });
+    trackerSelected = loaded.selected;
+    trackerUnknown = loaded.unknown;
+    trackerFromUrl = loaded.fromUrl;
+    if (loaded.fromUrl) writeTrackerSelection(trackerStorage(), trackerSelected);
+}
+
+function persistTrackerSelection() {
+    writeTrackerSelection(trackerStorage(), trackerSelected);
+    syncTrackerLocation();
 }
 
 // WAKE LOCK
@@ -3169,8 +3731,20 @@ function renderGateQuestion(step, panel, onDone) {
             },
         },
     });
+    const question = h('div', { class: 'gate-question' });
+    question.append(step.text);
+    if (step.href) {
+        question.appendChild(h('a', {
+            class: 'info-step-link',
+            href: step.href,
+            target: '_blank',
+            rel: 'noopener',
+            text: 'Meat temperature chart',
+            on: { click: (ev) => ev.stopPropagation() },
+        }));
+    }
     panel.append(
-        h('div', { class: 'gate-question', text: step.text }),
+        question,
         ...(runCount > 0 ? [h('div', { class: 'gate-run-count', text: `Checked ${runCount}×` })] : []),
         h('div', { class: 'gate-button-row' },
             answer('gate-yes-btn', 'Yes', () => completeTimer(step, panel, onDone)),
@@ -3715,8 +4289,12 @@ function bootstrap() {
         document.addEventListener('gesturestart', (e) => e.preventDefault());
     }
 
+    loadTrackerSelection();
     const recipeIdFromURL = getRecipeIdFromURL();
-    if (recipeIdFromURL && state.recipes.has(recipeIdFromURL)) {
+    const openTracker = (typeof location !== 'undefined' && new URLSearchParams(location.search).has('items')) || trackerHashWantsOpen();
+    if (openTracker) {
+        navigateTo('nutrition');
+    } else if (recipeIdFromURL && state.recipes.has(recipeIdFromURL)) {
         state.selectedRecipeIds = [recipeIdFromURL];
         unlockAudioContext();
         navigateTo('cooking');
@@ -3815,6 +4393,144 @@ function registerRecipeAgentTools() {
             },
             annotations: { readOnlyHint: false },
         },
+        {
+            name: 'search-nutrition-catalog',
+            description: 'Search stored recipes, products, and staples. Returns canonical keys for ?items= links.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    query: { type: 'string', description: 'Name, brand, alias, or key. Empty lists a short sample.' },
+                    type: { type: 'string', enum: ['all', 'recipe', 'product', 'staple'] },
+                },
+            },
+            /** @param {any} input */
+            execute(input) {
+                const query = typeof input?.query === 'string' ? input.query : '';
+                const type = typeof input?.type === 'string' ? input.type : 'all';
+                const items = filterTrackerMenu(trackerMenuGroups(), query, type).flatMap((/** @type {any} */ group) => group.items).slice(0, 20)
+                    .map((/** @type {any} */ food) => ({
+                        key: food.key, name: food.name, type: food.kind, serving: food.serving,
+                        calories: food.calories.value, protein: food.protein.value, carbs: food.carbs.value, fat: food.total_fat.value,
+                    }));
+                return { urlTemplate: TRACKER_URL_TEMPLATE, items };
+            },
+            annotations: { readOnlyHint: true },
+        },
+        {
+            name: 'nutrition-totals',
+            description: 'Calculate exact stored nutrition totals for catalog keys and quantities.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    items: {
+                        type: 'array',
+                        items: { type: 'object', properties: { key: { type: 'string' }, quantity: { type: 'number' } }, required: ['key'] },
+                    },
+                },
+                required: ['items'],
+            },
+            /** @param {any} input */
+            execute(input) {
+                const foods = trackerFoods();
+                const list = Array.isArray(input?.items) ? input.items : [];
+                const unknown = list.map((/** @type {any} */ item) => item?.key).filter((/** @type {string} */ key) => key && !resolveTrackerFood(foods, key));
+                const { selected, totals } = trackerTotalsForItems(foods, list);
+                return { selected, totals, unknown, url: trackerItemsUrl(selected) };
+            },
+            annotations: { readOnlyHint: true },
+        },
+        {
+            name: 'build-tracker-link',
+            description: 'Build a main.html?items= URL from catalog keys and optional quantities.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    items: {
+                        type: 'array',
+                        items: { type: 'object', properties: { key: { type: 'string' }, quantity: { type: 'number' } }, required: ['key'] },
+                    },
+                },
+                required: ['items'],
+            },
+            /** @param {any} input */
+            execute(input) {
+                const foods = trackerFoods();
+                const list = Array.isArray(input?.items) ? input.items : [];
+                /** @type {string[]} */
+                const unknown = [];
+                /** @type {Record<string, number>} */
+                const selected = {};
+                for (const item of list) {
+                    const food = resolveTrackerFood(foods, item?.key);
+                    const quantity = Number(item?.quantity ?? 1);
+                    if (!food?.key || !(quantity > 0)) unknown.push(item?.key);
+                    else selected[food.key] = (selected[food.key] || 0) + quantity;
+                }
+                return { items: serializeTrackerItems(selected), url: trackerItemsUrl(selected), unknown };
+            },
+            annotations: { readOnlyHint: true },
+        },
+        {
+            name: 'list-tracker-foods',
+            description: 'List tracker foods and the current food log.',
+            inputSchema: { type: 'object', properties: {} },
+            execute() {
+                loadTrackerSelection();
+                const foods = trackerFoods();
+                return {
+                    foods: Object.values(foods).map((food) => ({ key: food.key, name: food.name, type: food.kind })),
+                    selected: Object.entries(trackerSelected).map(([key, quantity]) => ({ key, name: foods[key]?.name ?? key, quantity })),
+                };
+            },
+            annotations: { readOnlyHint: true },
+        },
+        {
+            name: 'set-tracker-quantity',
+            description: 'Set a tracker food quantity. Zero removes it.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    key: { type: 'string', description: 'Food key from search-nutrition-catalog.' },
+                    quantity: { type: 'number', minimum: 0 },
+                },
+                required: ['key', 'quantity'],
+            },
+            /** @param {any} input */
+            execute(input) {
+                if (typeof input?.key !== 'string' || !Number.isFinite(input?.quantity) || input.quantity < 0) {
+                    return { error: 'Pass a food key and a quantity of zero or more.' };
+                }
+                const food = resolveTrackerFood(trackerFoods(), input.key);
+                if (!food?.key) return { error: `Unknown food key "${input.key}".` };
+                loadTrackerSelection();
+                if (input.quantity === 0) delete trackerSelected[food.key];
+                else trackerSelected[food.key] = input.quantity;
+                persistTrackerSelection();
+                if (state.screen === 'nutrition') renderNutritionScreen();
+                return { key: food.key, quantity: trackerSelected[food.key] ?? 0 };
+            },
+            annotations: { readOnlyHint: false },
+        },
+        {
+            name: 'build-custom-food',
+            description: 'Build JSON for a custom food.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    name: { type: 'string' },
+                    ...Object.fromEntries(TRACKER_NUTRIENTS.map(([key, label]) => [key, { type: 'number', minimum: 0, description: label }])),
+                },
+                required: ['name', ...TRACKER_NUTRIENTS.map(([key]) => key)],
+            },
+            /** @param {any} input */
+            execute(input) {
+                /** @type {Record<string, unknown>} */
+                const values = {};
+                for (const [key] of TRACKER_NUTRIENTS) values[key] = input?.[key];
+                return customFoodRecord(typeof input?.name === 'string' ? input.name : '', values);
+            },
+            annotations: { readOnlyHint: false },
+        },
     ]);
 }
 
@@ -3828,15 +4544,9 @@ export const stores = {
 // INGREDIENT FACTORY
 /** @typedef {Partial<IngredientFields>} IngredientDefaults */
 
-// Every ingredient must resolve to real nutrition data - there is no "missing" path. That data
-// can live in exactly one of two places, and the two overloads below are what enforce it at
-// compile time:
-//   1. A single `nutrition` label on the ingredient itself - for a true single product just
-//      sold at multiple retailers (e.g. the same jar of jam at Amazon vs. Whole Foods).
-//   2. `nutrition` on every entry in `products` - for a genuine multi-SKU category (e.g. peanut
-//      butter: Organic Unsweetened / Creamy / Crunchy really do have different macros, so no
-//      single generic number would be honest for whichever variant isn't selected).
-// Passing neither is a compile error, not a silently-missing-data ingredient.
+// Nutrition is required. The overloads below accept one ingredient-level label
+// (the same product sold at several stores) or a label on every product when
+// the variants differ. Passing neither is a compile error.
 /**
  * @overload
  * @param {string} name
@@ -3862,12 +4572,13 @@ function ingredientFactory(name, defaults = {}) {
     };
 }
 
+/** @param {number} calories @param {number} carbs @param {number} [sodium] @param {number} [fiber] */
+function scoop(calories, carbs, sodium = 0, fiber = 0) {
+    return { [u.unit.name]: { servings: 30, servingSize: 1, calories, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs, sodium, sugar: 0, protein: 0, fiber } };
+}
+
 // ITEMS
 export const i = {
-    // No nutrition available yet - a real fruit with meaningful calories/carbs, so a zero
-    // placeholder would be actively misleading.
-    // Generic/typical nutrition (not from this listing's own label) - a standard whole
-    // grapefruit, ~236g. Real produce values, just not brand-specific.
     grapefruit: ingredientFactory('Pink Grapefruit', {
         products: [{
             brand: 'Organic', variant: 'Red Grapefruit', size: 1, sizeUnit: u.unit,
@@ -3878,8 +4589,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - vinegar is close enough to calorie-free at
-    // typical usage to be a defensible placeholder (same reasoning as whiteVinegar above).
     champagneVinegar: ingredientFactory('Champagne Vinegar', {
         products: [{
             brand: 'O Olive Oil & Vinegar', variant: 'California Champagne Vinegar', size: 10.1, sizeUnit: u.fluidOunce,
@@ -3890,8 +4599,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - salt is essentially
-    // pure sodium chloride regardless of brand, so ~2300mg sodium/tsp is a standard real value.
     seaSalt: ingredientFactory('Sea Salt', {
         products: [{
             brand: 'Ancient', variant: 'Spring Salt, Organic', size: 7, sizeUnit: u.ounce, organic: true,
@@ -3902,8 +4609,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - the label is image-only on Amazon (typical
-    // for dried herbs), so this is a placeholder, not a real (scraped or measured) value.
     rosemary: ingredientFactory('Rosemary', {
         products: [{
             brand: '365', variant: 'Organic', organic: true,
@@ -3914,14 +4619,19 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard mushroom
-    // values, per roughly one whole king trumpet mushroom (~100g).
     kingOysterMushroom: ingredientFactory('King Trumpet Mushroom', {
         products: [{
             brand: 'Mushroom King Farm', variant: 'Organic Sliced', size: 4, sizeUnit: u.ounce, organic: true,
             listings: [{ price: 6.29, link: 'https://www.amazon.com/MUSHROOM-Organic-King-Trumpet-Mushrooms/dp/B0F9LQG2V8' }],
             nutrition: {
                 [u.unit.name]: { servings: 1, servingSize: 1, calories: 22, fat: 0.3, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 3, sodium: 5, sugar: 2, protein: 3, fiber: 1 },
+            },
+        },
+        {
+            brand: 'Ri Mushroom Co', variant: 'Organic King Trumpet (8 oz)', size: 8, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 9.99, link: 'https://www.amazon.com/dp/B0HBQSYC42' }],
+            nutrition: {
+                [u.ounce.name]: { servings: 8, servingSize: 1, calories: 13.15, fat: 0.09, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 2.41, sodium: 0.22, sugar: 0, protein: 0.68, fiber: 0.85 },
             },
         }],
     }),
@@ -3946,8 +4656,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard fennel bulb
-    // values, per one medium bulb (~234g).
     fennel: ingredientFactory('Fennel', {
         products: [{
             brand: 'Organic', size: 1, sizeUnit: u.unit,
@@ -3958,8 +4666,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard radicchio
-    // values, per one head (~350g).
     radicchio: ingredientFactory('Radicchio', {
         products: [{
             brand: 'Organic', size: 1, sizeUnit: u.unit,
@@ -3970,8 +4676,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - the label is image-only on Amazon (typical
-    // for dried herbs), so this is a placeholder, not a real (scraped or measured) value.
     dillWeed: ingredientFactory('Dill Weed', {
         products: [{
             brand: '365', variant: 'Organic', size: 0.46, sizeUnit: u.ounce, organic: true,
@@ -3982,9 +4686,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - the label is image-only on Amazon; distilled
-    // white vinegar is also close enough to calorie-free at typical usage to be a defensible
-    // placeholder even so, but flagging same as the others since it's not from a real label.
     whiteVinegar: ingredientFactory('White Vinegar', {
         products: [{
             brand: '365', variant: 'Organic Distilled', size: 32, sizeUnit: u.fluidOunce, organic: true,
@@ -4005,9 +4706,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - recipes use this by the spray (a mister/pump dose, ~0.2g),
-    // which is genuinely small enough that standard cooking-oil-spray labels round it to
-    // 0 cal/0g fat per spray (the same convention as e.g. PAM) - not a placeholder zero.
     avocadoOil: ingredientFactory('Avocado Oil', {
         shimmerAt: 330,
         products: [{
@@ -4019,8 +4717,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard honey-mustard
-    // dressing values, per 1 tbsp (15g).
     honeyDijonMustard: ingredientFactory('Honey Dijon Mustard', {
         products: [{
             brand: 'SideDish', variant: 'Honey Dijon Dressing', size: 8, sizeUnit: u.fluidOunce,
@@ -4031,8 +4727,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - a standard medium
-    // orange, ~131g.
     orange: ingredientFactory('Orange', {
         products: [{
             brand: 'Organic', variant: 'Valencia', size: 1, sizeUnit: u.unit,
@@ -4040,11 +4734,16 @@ export const i = {
             nutrition: {
                 [u.unit.name]: { servings: 1, servingSize: 1, calories: 62, fat: 0.2, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 15, sodium: 0, sugar: 12, protein: 1, fiber: 3 },
             },
+        },
+        {
+            brand: 'Whole Foods Market', variant: 'Navel (sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+            listings: [{ store: stores.wholeFoods, price: 2.29, link: 'https://www.amazon.com/dp/B000SE9NUG' }],
+            nutrition: {
+                [u.ounce.name]: { servings: 16, servingSize: 1, calories: 13.89, fat: 0.04, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3.56, sodium: 0.28, sugar: 2.41, protein: 0.26, fiber: 0.62 },
+            },
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard arugula
-    // values, per 100g.
     arugula: ingredientFactory('Arugula', {
         products: [{
             brand: '365', variant: 'Organic Baby Arugula Salad', size: 5, sizeUnit: u.ounce, organic: true,
@@ -4065,6 +4764,13 @@ export const i = {
             nutrition: {
                 [u.tbsp.name]: { servings: 8, servingSize: 2, calories: 60, fat: 5, saturatedFat: 3, transFat: 0, cholesterol: 0, carbs: 2, sodium: 20, sugar: 2, protein: 1, fiber: 0 },
             },
+        },
+        {
+            brand: 'Organic Valley', variant: 'Organic Sour Cream (16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 5.49, link: 'https://www.amazon.com/dp/B000O6GA5O' }],
+            nutrition: {
+                [u.tbsp.name]: { servings: 15, servingSize: 2, calories: 60, fat: 5, saturatedFat: 3.5, transFat: 0, cholesterol: 25, carbs: 2, sodium: 20, sugar: 1, protein: 1, fiber: 0 },
+            },
         }],
     }),
 
@@ -4078,8 +4784,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - Amazon's label for this listing is
-    // image-only, so this is a placeholder, not a real (scraped or measured) value.
     garlicPowder: ingredientFactory('Garlic Powder', {
         products: [{
             brand: '365', variant: 'Organic', size: 2.33, sizeUnit: u.ounce, organic: true,
@@ -4090,8 +4794,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - Amazon's label for this listing is
-    // image-only, so this is a placeholder, not a real (scraped or measured) value.
     onionPowder: ingredientFactory('Onion Powder', {
         products: [{
             brand: '365', variant: 'Organic', size: 2.33, sizeUnit: u.ounce, organic: true,
@@ -4102,9 +4804,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard mayonnaise
-    // values, scaled up from a typical ~94 cal/tbsp to a full cup (16 tbsp), matching how
-    // this ingredient is actually consumed in the one recipe that uses it.
     mayonnaise: ingredientFactory('Mayonnaise', {
         products: [{
             brand: '365', variant: 'Organic Squeezable', size: 11.2, sizeUnit: u.fluidOunce, organic: true,
@@ -4125,9 +4824,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard plant-based
-    // Italian sausage values, scaled to the whole 10oz (283g) package (recipe consumes it as
-    // "1 bag").
     abbotPeaItalianSausage: ingredientFactory('Abbot\'s Plant-Based Italian Sausage', {
         products: [{
             brand: "Abbot's", size: 10, sizeUnit: u.ounce,
@@ -4142,6 +4838,13 @@ export const i = {
         products: [{
             brand: '365', variant: 'Organic Large Brown Grade A (12 Count)', size: 12, sizeUnit: u.unit, organic: true,
             listings: [{ store: stores.wholeFoods, price: 5.99, link: 'https://www.amazon.com/365-Everyday-Value-Brown-Organic/dp/B07PDH5138' }],
+            nutrition: {
+                [u.unit.name]: { servings: 12, servingSize: 1, calories: 80, fat: 5, saturatedFat: 2, transFat: 0, cholesterol: 210, carbs: 0, sodium: 80, sugar: 0, protein: 7, fiber: 0 },
+            },
+        },
+        {
+            brand: '365', variant: 'Organic Extra Large Brown Grade A (12 Count)', size: 12, sizeUnit: u.unit, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 6.29, link: 'https://www.amazon.com/dp/B074H5HG3G' }],
             nutrition: {
                 [u.unit.name]: { servings: 12, servingSize: 1, calories: 80, fat: 5, saturatedFat: 2, transFat: 0, cholesterol: 210, carbs: 0, sodium: 80, sugar: 0, protein: 7, fiber: 0 },
             },
@@ -4160,11 +4863,6 @@ export const i = {
         }],
     }),
 
-    // No nutrition available yet - Amazon didn't expose a text nutrition table for this
-    // listing (baking soda is chemically invariant across brands, but serving-size
-    // conventions differ enough between labels that a real one is still needed here).
-    // Nutrition zeroed at the user's request - no text nutrition table was available for
-    // this listing, so this is a placeholder, not a real (scraped or measured) value.
     bakingSoda: ingredientFactory('Baking Soda', {
         products: [{
             brand: 'Arm & Hammer', size: 16, sizeUnit: u.ounce,
@@ -4185,8 +4883,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - the label is image-only on Amazon (typical
-    // for dried herbs), so this is a placeholder, not a real (scraped or measured) value.
     parsleyFlakes: ingredientFactory('Parsley Flakes', {
         products: [{
             brand: '365', variant: 'Organic Parsley', size: 0.24, sizeUnit: u.ounce, organic: true,
@@ -4217,8 +4913,6 @@ export const i = {
         },
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard onion values,
-    // per 1 tbsp minced (~10g), matching how this ingredient is actually used in recipes.
     whiteOnion: ingredientFactory('White Onion', {
         products: [{
             brand: 'Organic', size: 1, sizeUnit: u.unit,
@@ -4229,8 +4923,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - Amazon's label for these listings is
-    // image-only, so this is a placeholder, not a real (scraped or measured) value.
     blackPepper: ingredientFactory('Black Pepper', {
         products: [{
             brand: '365', variant: 'Organic Ground (1.8 oz)', size: 1.8, sizeUnit: u.ounce, organic: true,
@@ -4277,6 +4969,13 @@ export const i = {
             brand: '365', variant: 'Organic Shredded (10 oz)', listings: [{ store: stores.wholeFoods, price: 2.99, link: 'https://www.amazon.com/dp/B078J1FS9V' }], size: 10, sizeUnit: u.ounce,
         }, {
             brand: 'CAL ORGANIC', variant: 'Organic Whole (16 oz)', listings: [{ store: stores.wholeFoods, price: 1.79, link: 'https://www.amazon.com/dp/B00E3JELZ4' }], size: 16, sizeUnit: u.ounce, organic: true,
+        },
+        {
+            brand: 'Whole Foods Market', variant: 'Organic Whole Carrots (32 oz bag)', size: 32, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 3.29, link: 'https://www.amazon.com/dp/B07FY873SS' }],
+            nutrition: {
+                [u.ounce.name]: { servings: 32, servingSize: 1, calories: 11.62, fat: 0.07, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 2.72, sodium: 19.56, sugar: 1.34, protein: 0.26, fiber: 0.79 },
+            },
         }],
         nutrition: {
             [u.cup.name]:  { servings: 1, servingSize: 1, calories: 52,  fat: 0,    saturatedFat: 0,   transFat: 0, cholesterol: 0, carbs: 12, sodium: 88, sugar: 6, protein: 1,   fiber: 3   },
@@ -4330,7 +5029,7 @@ export const i = {
             brand: '365', variant: 'Organic (12 oz)', listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B07FWN3244' }], size: 12, sizeUnit: u.ounce, packageUnit: u.bag,
         }],
         nutrition: {
-            // Label: ~4 servings per bag, serving size 1 cup (85g)
+            // Label.
             [u.cup.name]: { servings: 4, servingSize: 1, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 6, sodium: 30, sugar: 3, protein: 1, fiber: 2 },
         },
         conversions: {
@@ -4395,21 +5094,17 @@ export const i = {
             brand: 'SideDish', variant: 'Creamy Sesame (8 fl oz)', listings: [{ store: stores.wholeFoods, price: 6.53, link: 'https://www.amazon.com/dp/B0CR56SHBK' }], size: 8, sizeUnit: u.fluidOunce,
         }],
         nutrition: {
-            // Label: ~7 servings per container, serving size 2 tbsp (30g)
+            // Label.
             [u.tbsp.name]: { servings: 7, servingSize: 2, calories: 100, fat: 7, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 9, sodium: 330, sugar: 6, protein: 2, fiber: 1 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for cooked quinoa, per 1 cup (~185g).
     quinoa: ingredientFactory('Cooked Quinoa', {
         nutrition: {
             [u.cup.name]: { servings: 1, servingSize: 1, calories: 222, fat: 3.6, saturatedFat: 0.4, transFat: 0, cholesterol: 0, carbs: 39, sodium: 13, sugar: 1.6, protein: 8.1, fiber: 5.2 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for canned black beans, drained,
-    // per 1 cup. One 15 oz (425 g) can yields ~1.5 cups drained, which is how the recipe
-    // measures it.
     blackBean: ingredientFactory('Black Beans', {
         nutrition: {
             [u.cup.name]: { servings: 1, servingSize: 1, calories: 218, fat: 0.9, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 40, sodium: 460, sugar: 1, protein: 14.5, fiber: 16.6 },
@@ -4466,7 +5161,7 @@ export const i = {
             {
                 brand: 'Blueprint', variant: 'Raw', listings: [{ store: stores.amazon, link: 'https://www.amazon.com/Blueprint-Bryan-Johnson-Macadamia-Nuts/dp/B0DNGJFBS1', price: 12 }], size: 4, sizeUnit: u.ounce, organic: false,
                 nutrition: {
-                    // Label: 1 oz (28g) serving = 210 cal etc; scaled ×4 to a per-cup value (1 cup ≈ 4 oz, per the ingredient's conversion factor above)
+                    // Label.
                     [u.cup.name]: { servings: 1, servingSize: 1, calories: 840, fat: 88, saturatedFat: 16, transFat: 0, cholesterol: 0, carbs: 16, sodium: 8, sugar: 4, protein: 8, fiber: 12 },
                 },
             },
@@ -4539,10 +5234,18 @@ export const i = {
     }),
 
     celery: ingredientFactory('Celery', {
+        products: [{
+            brand: 'Organic', variant: 'Organic Celery Bunch', size: 1, sizeUnit: u.unit, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B000P6H21O' }],
+            nutrition: {
+                [u.cup.name]: { servings: 6, servingSize: 0.5, calories: 8, fat: 0.09, saturatedFat: 0.02, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 40, sugar: 0.677, protein: 0.35, fiber: 0.81 },
+            },
+        }],
         nutrition: { [u.unit.name]: { servings: 1, servingSize: 1, calories: 6, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 32, sugar: 1, protein: 0.3, fiber: 1 } },
         conversions: {
             // 1 medium stalk chopped ≈ ½ cup (8 tbsp) - lets tbsp-measured amounts resolve nutrition.
             [u.tbsp.name]: { to: u.unit, factor: 0.125 },
+            [u.unit.name]: { to: u.cup, factor: 0.5 },
         },
     }),
 
@@ -4552,7 +5255,7 @@ export const i = {
         }],
         nutrition: { [u.ounce.name]: { servings: 1, servingSize: 1, calories: 7, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1, sodium: 24, sugar: 0.1, protein: 0.9, fiber: 1 } },
         conversions: {
-            // Package label: 1 cup (100g) per serving → 100g / 28.3495 g/oz ≈ 3.53 oz/cup
+            // Label.
             [u.cup.name]: { to: u.ounce, factor: 3.53 },
         },
     }),
@@ -4563,12 +5266,19 @@ export const i = {
         }],
         nutrition: { [u.ounce.name]: { servings: 1, servingSize: 1, calories: 8, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 11, sugar: 0.2, protein: 0.7, fiber: 1 } },
         conversions: {
-            // Package label: 1⅓ cup (85g) per serving → 85g / 1.333 cup / 28.3495 g/oz ≈ 2.25 oz/cup
+            // Label.
             [u.cup.name]: { to: u.ounce, factor: 2.25 },
         },
     }),
 
     banana: ingredientFactory('Organic Banana', {
+        products: [{
+            brand: 'Organic', variant: 'Organic Banana (sold individually)', size: 1, sizeUnit: u.unit, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 0.23, link: 'https://www.amazon.com/dp/B0787Y4V6T' }],
+            nutrition: {
+                [u.unit.name]: { servings: 1, servingSize: 1, calories: 105.02, fat: 0.39, saturatedFat: 0.13, transFat: 0, cholesterol: 0, carbs: 26.95, sodium: 1.18, sugar: 14.43, protein: 1.29, fiber: 3.07 },
+            },
+        }],
         nutrition: { [u.unit.name]: { servings: 1, servingSize: 1, calories: 105, fat: 0.3, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 27, sodium: 1, sugar: 14, protein: 1.3, fiber: 3 } },
     }),
 
@@ -4625,17 +5335,35 @@ export const i = {
         },
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - standard black brewed
-    // coffee per USDA data, brand-agnostic since cold brew is commonly home-brewed.
     coldBrewCoffee: ingredientFactory('Cold Brew Coffee', {
+        products: [{
+            brand: 'Pop & Bottle', variant: 'Cold Brew Light Roast Unsweet Black, Organic (50 fl oz)', size: 50, sizeUnit: u.fluidOunce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 7.49, link: 'https://www.amazon.com/dp/B0G1TMHF6N' }],
+            nutrition: {
+                [u.fluidOunce.name]: { servings: 4.17, servingSize: 12, calories: 10, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 2, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
+            },
+        }],
         nutrition: {
             [u.fluidOunce.name]: { servings: 1, servingSize: 8, calories: 5, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 5, sugar: 0, protein: 1, fiber: 0 },
         },
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - standard flavored
-    // liquid coffee creamer (e.g. French Vanilla style) per tablespoon serving.
+    // Typical nutrition.
     coffeeCreamer: ingredientFactory('Coffee Creamer', {
+        products: [{
+            brand: 'Chobani', variant: 'Sweet Cream (24 fl oz)', size: 24, sizeUnit: u.fluidOunce,
+            listings: [{ store: stores.wholeFoods, price: 4.72, link: 'https://www.amazon.com/dp/B07Z191DQ6' }],
+            nutrition: {
+                [u.tbsp.name]: { servings: 47, servingSize: 1, calories: 35, fat: 1.5, saturatedFat: 1, transFat: 0, cholesterol: 5, carbs: 5, sodium: 10, sugar: 5, protein: 0, fiber: 0 },
+            },
+        },
+        {
+            brand: 'Chobani', variant: 'Caramel Macchiato (24 fl oz)', size: 24, sizeUnit: u.fluidOunce,
+            listings: [{ store: stores.wholeFoods, price: 4.72, link: 'https://www.amazon.com/dp/B0D79Q7HMB' }],
+            nutrition: {
+                [u.tbsp.name]: { servings: 48, servingSize: 1, calories: 35, fat: 1.5, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 5, sodium: 5, sugar: 5, protein: 0, fiber: 0 },
+            },
+        }],
         nutrition: {
             [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 35, fat: 1.5, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 5, sodium: 5, sugar: 5, protein: 0, fiber: 0 },
         },
@@ -4717,11 +5445,12 @@ export const i = {
 
     longevityMix: ingredientFactory('Longevity Mix', {
         products: [{
-            brand: 'Blueprint', variant: 'Blood Orange (30 servings)', listings: [{ store: stores.amazon, price: 49, link: 'https://www.amazon.com/dp/B0D3GBRNSX', discount: { subscribeAndSave10: true } }], size: 30, sizeUnit: u.unit,
+            brand: 'Blueprint', variant: 'Blood Orange', listings: [{ store: stores.amazon, price: 49, link: 'https://www.amazon.com/dp/B0D3GBRNSX', discount: { subscribeAndSave10: true } }], size: 30, sizeUnit: u.unit,
+            nutrition: scoop(10, 3),
+        }, {
+            brand: 'Blueprint', variant: 'Raspberry',
+            nutrition: scoop(10, 0),
         }],
-        nutrition: {
-            [u.unit.name]: { servings: 30, servingSize: 1, calories: 10, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
-        },
     }),
 
     collagenPowder: ingredientFactory('Collagen Peptides', {
@@ -4742,8 +5471,7 @@ export const i = {
         },
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard honey values,
-    // per 1 tsp (~7g). Link is also currently dead ("Page Not Found") - needs a fresh one.
+    // Typical nutrition.
     manukaHoney: ingredientFactory('Manuka Honey', {
         products: [{
             brand: 'Blueprint', variant: 'Manuka Honey', listings: [{ store: stores.amazon, link: 'https://www.amazon.com/dp/B0DQLSXYZ' }],
@@ -4780,8 +5508,7 @@ export const i = {
         ],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard raw boneless
-    // skinless chicken thigh values, per 1 lb (453.6g).
+    // Typical nutrition.
     chickenThigh: ingredientFactory('Chicken Thighs (Boneless Skinless)', {
         isMeatProduct: true,
         products: [{
@@ -4792,68 +5519,70 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - dried chile de árbol
-    // pods are essentially never sold with a per-pod nutrition label, so this estimates a
-    // single ~1g dried pod from generic dried-chile USDA values.
+    // Typical nutrition.
     chileDeArbol: ingredientFactory('Chile de Árbol (Dried)', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 3, fat: 0.1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.5, sodium: 1, sugar: 0.1, protein: 0.1, fiber: 0.2 },
         },
     }),
 
-    // Generic/typical nutrition - chile pequín and chiltepín are used interchangeably here;
-    // pods are tiny (~0.3g dried), so values are near-negligible per pod.
+    // Typical nutrition.
     chilePequin: ingredientFactory('Chile Pequín / Chiltepín (Dried)', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 1, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.2, sodium: 0, sugar: 0, protein: 0, fiber: 0.1 },
         },
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - standard USDA values
-    // for one medium red bell pepper (~119g).
+    // Typical nutrition.
     redBellPepper: ingredientFactory('Red Bell Pepper', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 31, fat: 0.3, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7.3, sodium: 3, sugar: 5, protein: 1.2, fiber: 2.5 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for one raw garlic clove (~3g).
+    // Typical nutrition.
     garlicClove: ingredientFactory('Garlic Clove', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 4, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1, sodium: 0.5, sugar: 0, protein: 0.2, fiber: 0.1 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for fresh cilantro, per 1 tbsp chopped (~1g).
+    // Typical nutrition.
     cilantro: ingredientFactory('Fresh Cilantro', {
+        products: [{
+            brand: 'Nature\'s Reward', variant: 'Fresh Cilantro (1 bunch)', size: 1, sizeUnit: u.bunch,
+            listings: [{ store: stores.wholeFoods, price: 0.89, link: 'https://www.amazon.com/dp/B08731HWZV' }],
+            nutrition: {
+                [u.cup.name]: { servings: 1, servingSize: 1.5, calories: 20, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3, sodium: 15, sugar: 2, protein: 1, fiber: 1 },
+            },
+        }],
         nutrition: {
             [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 1, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.1, sodium: 0, sugar: 0, protein: 0, fiber: 0.1 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for ground cumin, per 1 tsp (~2.1g).
+    // Typical nutrition.
     cumin: ingredientFactory('Ground Cumin', {
         nutrition: {
             [u.tsp.name]: { servings: 1, servingSize: 1, calories: 8, fat: 0.5, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 0.9, sodium: 4, sugar: 0.1, protein: 0.4, fiber: 0.2 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for ground coriander, per 1 tsp (~1.8g).
+    // Typical nutrition.
     coriander: ingredientFactory('Ground Coriander', {
         nutrition: {
             [u.tsp.name]: { servings: 1, servingSize: 1, calories: 5, fat: 0.3, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1, sodium: 1, sugar: 0.1, protein: 0.2, fiber: 0.5 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for chili powder, per 1 tsp (~2.7g).
+    // Typical nutrition.
     chiliPowder: ingredientFactory('Chili Powder', {
         nutrition: {
             [u.tsp.name]: { servings: 1, servingSize: 1, calories: 8, fat: 0.4, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 1.4, sodium: 26, sugar: 0.2, protein: 0.4, fiber: 0.9 },
         },
     }),
 
-    // From the product label: per 1 burger (71g); 4 burgers per 10 oz box. Sold as a
-    // countable frozen patty, so the recipe measures it by the unit and the box counts as 4.
+    // Product label.
     drPraegersCrunchyCauliflowerBurger: ingredientFactory("Dr. Praeger's Crunchy Cauliflower Burger", {
         products: [{
             brand: "Dr. Praeger's", variant: 'Crunchy Cauliflower Veggie Burgers (4 Count, 10 oz)',
@@ -4867,27 +5596,27 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for yellow mustard, per 1 tsp (~5g).
+    // Typical nutrition.
     mustard: ingredientFactory('Yellow Mustard', {
         nutrition: {
             [u.tsp.name]: { servings: 1, servingSize: 1, calories: 3, fat: 0.2, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.4, sodium: 55, sugar: 0.1, protein: 0.2, fiber: 0.1 },
         },
     }),
 
-    // Generic/typical nutrition - a standard white hamburger bun (~50g).
+    // Typical nutrition.
     hamburgerBun: ingredientFactory('Hamburger Bun', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 120, fat: 2, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 21, sodium: 206, sugar: 3, protein: 4, fiber: 1 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for dill pickles, per 1 medium spear (~35g).
+    // Typical nutrition.
     pickle: ingredientFactory('Dill Pickle', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 5, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 340, sugar: 0.5, protein: 0, fiber: 0.5 },
         },
     }),
-    // Generic/typical nutrition - standard USDA values for rolled oats, per 1 cup (~80g).
+    // Typical nutrition.
     rolledOats: ingredientFactory('Rolled Oats', {
         products: [{
             brand: '365', variant: 'Old Fashioned Rolled Oats', listings: [{ store: stores.wholeFoods }],
@@ -4897,7 +5626,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for pitted Medjool dates, per 1 date (~24g).
+    // Typical nutrition.
     medjoolDate: ingredientFactory('Medjool Dates (Pitted)', {
         conversions: {
             [u.gram.name]: { to: u.unit, factor: 1 / 24 },  // ~24g per pitted Medjool date
@@ -4910,7 +5639,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - allulose is a noncaloric sweetener, so zeroed.
+    // Typical nutrition.
     allulose: ingredientFactory('Allulose', {
         products: [{
             brand: 'Wholesome Yum', variant: 'Powdered Allulose', listings: [{ store: stores.amazon, price: 16.99, link: 'https://www.amazon.com/dp/B07RLP444V' }],
@@ -4920,7 +5649,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for maple extract, negligible per tsp.
+    // Typical nutrition.
     mapleExtract: ingredientFactory('Maple Extract', {
         products: [{
             brand: 'McCormick', variant: 'Pure Maple Extract', listings: [{ store: stores.amazon, price: 5.49, link: 'https://www.amazon.com/McCormick-Pure-Maple-Flavor/dp/B00032GJCO' }],
@@ -4930,7 +5659,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for ground flaxseed, per 1 tbsp (~7g).
+    // Typical nutrition.
     groundFlaxseed: ingredientFactory('Ground Flaxseed', {
         products: [{
             brand: '365', variant: 'Organic Ground Flaxseed', listings: [{ store: stores.wholeFoods }],
@@ -4940,7 +5669,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for vanilla powder, negligible per ¼ tsp.
+    // Typical nutrition.
     vanillaPowder: ingredientFactory('Vanilla Powder', {
         products: [{
             brand: 'Native Vanilla', variant: 'Bean Powder', listings: [{ store: stores.amazon, price: 15.99, link: 'https://www.amazon.com/Native-Vanilla-Organic-Powder-ounce/dp/B07Z7J3KBK' }],
@@ -4950,18 +5679,24 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard values for mini dark chocolate chips, per 1 tbsp (~11g).
+    // Typical nutrition.
     miniDarkChocolateChip: ingredientFactory('Mini Dark Chocolate Chips', {
         products: [{
             brand: '365', variant: 'Mini Chocolate Chips (Dark)', listings: [{ store: stores.wholeFoods }],
             nutrition: {
                 [u.cup.name]: { servings: 1, servingSize: 0.25, calories: 200, fat: 16, saturatedFat: 10, transFat: 0, cholesterol: 0, carbs: 24, sodium: 0, sugar: 20, protein: 2, fiber: 2 },
             },
+        },
+        {
+            brand: 'Guittard', variant: 'Semi-Sweet Chocolate Baking Chips (9 oz)', size: 9, sizeUnit: u.ounce,
+            listings: [{ store: stores.wholeFoods, price: 5.79, link: 'https://www.amazon.com/dp/B0GV4LDM1F' }],
+            nutrition: {
+                [u.gram.name]: { servings: 17, servingSize: 15, calories: 80, fat: 4, saturatedFat: 2.5, transFat: 0, cholesterol: 0, carbs: 10, sodium: 0, sugar: 8, protein: 1, fiber: 2 },
+            },
         }],
     }),
 
-    // From the product label: per 1 link (85g), 5 links per 12 oz package. The recipe tracks
-    // the package by count (5 links) and remembers that chicken sausage needs to finish at 165°F.
+    // Product label.
     chickenSausage: ingredientFactory('Chicken Sausage', {
         isMeatProduct: true,
         products: [{
@@ -4970,12 +5705,24 @@ export const i = {
             nutrition: {
                 [u.unit.name]: { servings: 5, servingSize: 1, calories: 190, fat: 13, saturatedFat: 3.5, transFat: 0.5, cholesterol: 80, carbs: 1, sodium: 420, sugar: 0, protein: 17, fiber: 0 },
             },
+        },
+        {
+            brand: 'Whole Foods Market', variant: 'Spicy Italian Chicken Sausage Links (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+            listings: [{ store: stores.wholeFoods, price: 5.99, link: 'https://www.amazon.com/dp/B07FZGK294' }],
+            nutrition: {
+                [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 100, fat: 3.5, saturatedFat: 1, transFat: 0, cholesterol: 75, carbs: 1, sodium: 710, sugar: 0, protein: 16, fiber: 1 },
+            },
+        },
+        {
+            brand: 'Whole Foods Market', variant: 'Organic Chicken Bratwurst (4 links, 12 oz)', size: 4, sizeUnit: u.unit, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 7.29, link: 'https://www.amazon.com/dp/B07NRFRFL7' }],
+            nutrition: {
+                [u.unit.name]: { servings: 4, servingSize: 1, calories: 110, fat: 5, saturatedFat: 1.5, transFat: 0, cholesterol: 70, carbs: 0, sodium: 570, sugar: 0, protein: 15, fiber: 0 },
+            },
         }],
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - standard USDA values
-    // for a raw boneless pork shoulder/butt roast (per pound). The user usually buys a
-    // pre-salted roast, so the cooking steps skip additional salt.
+    // Typical nutrition.
     porkShoulder: ingredientFactory('Pork Shoulder', {
         isMeatProduct: true,
         requiresDateLabel: true,
@@ -4988,8 +5735,7 @@ export const i = {
         }],
     }),
 
-    // From the product label: per 1 pack (100g), 4 servings per 12 oz package. The recipe
-    // cooks one 4-serving pack for 4 minutes, which is also the package's cook time.
+    // Product label.
     tinglyChiliMomofukuNoodles: ingredientFactory('Tingly Chili Momofuku Noodles', {
         products: [{
             brand: 'Momofuku', variant: 'Tingly Chili (12 oz, 4 packs)', size: 4, sizeUnit: u.unit, packageUnit: u.package,
@@ -5004,8 +5750,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - fresh cranberries
-    // per 12 oz bag, based on standard USDA values (1 cup whole = ~100g).
+    // Typical nutrition.
     cranberry: ingredientFactory('Fresh Cranberries', {
         products: [{
             brand: 'generic', variant: 'Fresh Cranberries (12 oz bag)', size: 12, sizeUnit: u.ounce,
@@ -5013,10 +5758,24 @@ export const i = {
             nutrition: {
                 [u.ounce.name]: { servings: 1, servingSize: 1, calories: 14, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3.6, sodium: 0, sugar: 1.4, protein: 0.1, fiber: 1.4 },
             },
+        },
+        {
+            brand: 'Organic', variant: 'Organic Fresh Cranberries (12 oz)', size: 12, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 3.5, link: 'https://www.amazon.com/dp/B000P717RS' }],
+            nutrition: {
+                [u.ounce.name]: { servings: 12, servingSize: 1, calories: 13.04, fat: 0.04, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3.39, sodium: 0.57, sugar: 1.21, protein: 0.13, fiber: 1.02 },
+            },
         }],
     }),
 
     sugar: ingredientFactory('Sugar', {
+        products: [{
+            brand: '365', variant: 'Organic Sugar (32 oz)', size: 32, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 4.29, link: 'https://www.amazon.com/dp/B074VBL8FP' }],
+            nutrition: {
+                [u.tsp.name]: { servings: 113, servingSize: 2, calories: 30, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 8, sodium: 0, sugar: 8, protein: 0, fiber: 0 },
+            },
+        }],
         conversions: {
             [u.cup.name]: { to: u.ounce, factor: 7.1 },
         },
@@ -5025,8 +5784,7 @@ export const i = {
         },
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - zest of one medium
-    // orange (~2 tbsp, ~6g), negligible macros but real flavor.
+    // Typical nutrition.
     orangeZest: ingredientFactory('Orange Zest', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 1, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.3, sodium: 0, sugar: 0, protein: 0, fiber: 0.1 },
@@ -5051,21 +5809,1144 @@ export const i = {
         }],
     }),
 
-    // USDA SR Legacy 173410, Butter, salted, scaled from per 100 g to 1 tbsp (14.2 g).
-    // The Cheddy Mac box says "butter" and does not say salted or unsalted.
+    // USDA.
     saltedButter: ingredientFactory('Salted Butter', {
+        products: [{
+            brand: '365', variant: 'Salted Butter (16 oz)', size: 16, sizeUnit: u.ounce,
+            listings: [{ store: stores.wholeFoods, price: 3.99, link: 'https://www.amazon.com/dp/B08BQS7BRR' }],
+            nutrition: {
+                [u.tbsp.name]: { servings: 32, servingSize: 1, calories: 100, fat: 11, saturatedFat: 7, transFat: 0, cholesterol: 0, carbs: 0, sodium: 90, sugar: 0, protein: 0, fiber: 0 },
+            },
+        }],
         nutrition: {
             [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 102, fat: 11.52, saturatedFat: 7.29, transFat: 0.47, cholesterol: 30.53, carbs: 0.01, sodium: 91, sugar: 0.01, protein: 0.12, fiber: 0 },
         },
     }),
 
-    // USDA SR Legacy 170872, milk, lowfat, 1% milkfat, with added vitamin A and D,
-    // scaled from per 100 g to 1 cup (244 g). Trans fat is not reported on that record.
-    // The Cheddy Mac box says "low fat milk".
+    // USDA.
     lowFatMilk: ingredientFactory('Low-Fat Milk', {
         nutrition: {
             [u.cup.name]: { servings: 1, servingSize: 1, calories: 102, fat: 2.37, saturatedFat: 1.54, transFat: 0, cholesterol: 12.2, carbs: 12.18, sodium: 107, sugar: 12.69, protein: 8.22, fiber: 0 },
         },
+    }),
+
+    // Typical nutrition.
+    spaghetti: ingredientFactory('Spaghetti', {
+        nutrition: {
+            [u.ounce.name]: { servings: 1, servingSize: 2, calories: 200, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 42, sodium: 0, sugar: 1.5, protein: 7, fiber: 2 },
+        },
+    }),
+
+    // Typical nutrition.
+    parmesan: ingredientFactory('Grated Parmesan', {
+        nutrition: {
+            [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 22, fat: 1.4, saturatedFat: 0.9, transFat: 0, cholesterol: 4, carbs: 0.2, sodium: 76, sugar: 0, protein: 2, fiber: 0 },
+        },
+    }),
+
+    // Typical nutrition.
+    freshBasil: ingredientFactory('Fresh Basil', {
+        nutrition: {
+            [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 0.1, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
+        },
+    }),
+
+    // Typical nutrition.
+    romanoParmigiano: ingredientFactory('Romano-Parmigiano', {
+        nutrition: {
+            [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 22, fat: 1.4, saturatedFat: 0.9, transFat: 0, cholesterol: 4, carbs: 0.2, sodium: 76, sugar: 0, protein: 2, fiber: 0 },
+        },
+    }),
+
+    // Product label.
+    dryQuinoa: ingredientFactory('Uncooked Quinoa', {
+        products: [
+            {
+                brand: '365', variant: 'Organic White Quinoa (16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.19, link: 'https://www.amazon.com/dp/B084NHCJWK' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 10, servingSize: 0.25, calories: 160, fat: 2.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 31, sodium: 0, sugar: 1, protein: 6, fiber: 3 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    apple: ingredientFactory('Apple', {
+        products: [
+            {
+                brand: 'Organic', variant: 'Honeycrisp (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 3.29, link: 'https://www.amazon.com/dp/B001GIP2A8' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 17.02, fat: 0.03, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 4.16, sodium: 0.04, sugar: 3.51, protein: 0.03, fiber: 0.49 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Granny Smith (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.49, link: 'https://www.amazon.com/dp/B003TQA73M' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 16.44, fat: 0.05, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3.86, sodium: 0.28, sugar: 2.72, protein: 0.12, fiber: 0.79 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Fuji (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.49, link: 'https://www.amazon.com/dp/B000YTXXDI' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 17.86, fat: 0.05, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 4.31, sodium: 0.28, sugar: 3.31, protein: 0.06, fiber: 0.6 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Cosmic Crisp (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B0829RV69F' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 14.74, fat: 0.05, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 3.92, sodium: 0.28, sugar: 2.95, protein: 0.07, fiber: 0.68 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    sweetPotato: ingredientFactory('Sweet Potato', {
+        products: [
+            {
+                brand: 'Organic', variant: 'Orange Sweet Potato (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.99, link: 'https://www.amazon.com/dp/B07FZKXQT2' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 24.38, fat: 0.01, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 5.7, sodium: 15.59, sugar: 1.19, protein: 0.45, fiber: 0.85 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Red Sweet Potato (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 1.99, link: 'https://www.amazon.com/dp/B0787TK7XY' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 24.38, fat: 0.01, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 5.7, sodium: 15.59, sugar: 1.19, protein: 0.45, fiber: 0.85 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    redOnion: ingredientFactory('Red Onion', {
+        products: [
+            {
+                brand: 'Generic', variant: 'Red Onion (sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.19, link: 'https://www.amazon.com/dp/B0787T926H' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 11.34, fat: 0.03, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 2.65, sodium: 1.13, sugar: 1.2, protein: 0.31, fiber: 0.48 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    jalapeno: ingredientFactory('Jalapeño Pepper', {
+        products: [
+            {
+                brand: 'Generic', variant: 'Green Jalapeño (sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 3.99, link: 'https://www.amazon.com/dp/B0787VZY5V' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 8.22, fat: 0.1, saturatedFat: 0.03, transFat: 0, cholesterol: 0, carbs: 1.84, sodium: 0.85, sugar: 1.17, protein: 0.26, fiber: 0.79 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    peach: ingredientFactory('Peach', {
+        products: [
+            {
+                brand: 'Generic', variant: 'Yellow Peach (sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.79, link: 'https://www.amazon.com/dp/B07J6Y2K75' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 11.06, fat: 0.07, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 2.7, sodium: 0, sugar: 2.38, protein: 0.26, fiber: 0.43 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    pear: ingredientFactory('Pear', {
+        products: [
+            {
+                brand: 'Organic', variant: 'D\'Anjou (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.69, link: 'https://www.amazon.com/dp/B000P6L3QE' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 16.16, fat: 0.04, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 4.32, sodium: 0.28, sugar: 2.76, protein: 0.1, fiber: 0.88 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    brusselsSprouts: ingredientFactory('Brussels Sprouts', {
+        products: [
+            {
+                brand: 'Generic', variant: 'Fresh Brussels Sprouts (2 lb bag)', size: 2, sizeUnit: u.pound,
+                listings: [{ store: stores.wholeFoods, price: 5.69, link: 'https://www.amazon.com/dp/B08285KYVT' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 32, servingSize: 1, calories: 12.19, fat: 0.09, saturatedFat: 0.02, transFat: 0, cholesterol: 0, carbs: 2.54, sodium: 7.09, sugar: 0.62, protein: 0.96, fiber: 1.08 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    avocado: ingredientFactory('Avocado', {
+        products: [
+            {
+                brand: 'Organic', variant: 'Hass Large (sold individually)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 2.5, link: 'https://www.amazon.com/dp/B0014GLSE6' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 4, servingSize: 0.25, calories: 80, fat: 7, saturatedFat: 1.1, transFat: 0, cholesterol: 0, carbs: 4.3, sodium: 3.5, sugar: 0.33, protein: 1, fiber: 3.4 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Hass Avocado Bag (4 ct)', size: 4, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.99, link: 'https://www.amazon.com/dp/B07FYCB4WX' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 16, servingSize: 0.25, calories: 80, fat: 7, saturatedFat: 1.1, transFat: 0, cholesterol: 0, carbs: 4.3, sodium: 3.5, sugar: 0.33, protein: 1, fiber: 3.4 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    mandarin: ingredientFactory('Mandarin / Clementine', {
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Clementine (3 lb bag)', size: 3, sizeUnit: u.pound,
+                listings: [{ store: stores.wholeFoods, price: 4.99, link: 'https://www.amazon.com/dp/B01M2VFYCN' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 18, servingSize: 1, calories: 40, fat: 0.24, saturatedFat: 0.03, transFat: 0, cholesterol: 0, carbs: 10, sodium: 1.5, sugar: 8.041, protein: 0.62, fiber: 1.4 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Organic Mandarins (2 lb bag)', size: 2, sizeUnit: u.pound, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.99, link: 'https://www.amazon.com/dp/B07PNCQ2RR' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 10, servingSize: 1, calories: 50, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 12, sodium: 0, sugar: 10, protein: 1, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    porkSausage: ingredientFactory('Pork Sausage', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Spicy Italian Pork Sausage (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 5.99, link: 'https://www.amazon.com/dp/B07PK4W2K7' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 160, fat: 10, saturatedFat: 3.5, transFat: 0, cholesterol: 50, carbs: 1, sodium: 510, sugar: 0, protein: 15, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Bulk Mild Italian Pork Sausage (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 7.39, link: 'https://www.amazon.com/dp/B0787Z4BLG' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 160, fat: 11, saturatedFat: 3.5, transFat: 0, cholesterol: 0, carbs: 1, sodium: 480, sugar: 0, protein: 15, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Country Pork Breakfast Sausage (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 5.98, link: 'https://www.amazon.com/dp/B07R7P7BQQ' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 320, fat: 25, saturatedFat: 9, transFat: 0, cholesterol: 75, carbs: 2, sodium: 770, sugar: 2, protein: 17, fiber: 0 },
+                },
+            },
+            {
+                brand: '365', variant: 'Country Breakfast Pork Sausage (16 oz package)', size: 16, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 6.49, link: 'https://www.amazon.com/dp/B0914WXJZ7' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 6, servingSize: 2.5, calories: 210, fat: 16, saturatedFat: 5, transFat: 0, cholesterol: 40, carbs: 1, sodium: 500, sugar: 0.99, protein: 10, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    groundBeef: ingredientFactory('Ground Beef', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: '90/10 Ground Beef (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 8.99, link: 'https://www.amazon.com/dp/B07DS8DMQC' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 4, servingSize: 4, calories: 210, fat: 12, saturatedFat: 5, transFat: 0, cholesterol: 80, carbs: 0, sodium: 80, sugar: 0, protein: 24, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: '80/20 Ground Beef (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 6.39, link: 'https://www.amazon.com/dp/B0FK5KMY1P' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 230, fat: 18, saturatedFat: 7, transFat: 0, cholesterol: 65, carbs: 0, sodium: 60, sugar: 0, protein: 16, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    porkChop: ingredientFactory('Pork Loin', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Bone-In Loin Chop (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 5.25, link: 'https://www.amazon.com/dp/B07NQPWTMC' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 48.19, fat: 2.56, saturatedFat: 0.85, transFat: 0.03, cholesterol: 19.56, carbs: 0, sodium: 15.59, sugar: 0, protein: 5.87, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Boneless Loin Chop (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 7.99, link: 'https://www.amazon.com/dp/B07G592VN5' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 56.98, fat: 3.67, saturatedFat: 1.25, transFat: 0.02, cholesterol: 16.73, carbs: 0, sodium: 23.25, sugar: 0, protein: 5.99, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    beefSteak: ingredientFactory('Beef Steak', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Bone-In Ribeye Steak (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 21.59, link: 'https://www.amazon.com/dp/B078TFVXX2' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 72.04, fat: 5.68, saturatedFat: 2.26, transFat: 0.28, cholesterol: 17.76, carbs: 0, sodium: 12.06, sugar: 0, protein: 5.31, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Chuck Flat Iron Steak, Pasture Raised (fresh)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 6.99, link: 'https://www.amazon.com/dp/B07DF7XJCW' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 65.69, fat: 5.05, saturatedFat: 1.8, transFat: 0.19, cholesterol: 18.92, carbs: 0, sodium: 13.73, sugar: 0, protein: 5.22, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Boneless Ribeye Steak (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 27.99, link: 'https://www.amazon.com/dp/B07D9LXYFM' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 72.04, fat: 5.68, saturatedFat: 2.26, transFat: 0.28, cholesterol: 17.76, carbs: 0, sodium: 12.06, sugar: 0, protein: 5.31, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Organic Grass-Fed NY Strip Steak, boneless (fresh, sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 23.19, link: 'https://www.amazon.com/dp/B0FK5JSJRP' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 46.16, fat: 2.31, saturatedFat: 0.98, transFat: 0, cholesterol: 17.31, carbs: 0, sodium: 12.79, sugar: 0, protein: 6.27, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    whiteMushroom: ingredientFactory('White Mushroom', {
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Organic White Mushrooms (8 oz)', size: 8, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B07NQKHX9N' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 8, servingSize: 1, calories: 6.24, fat: 0.1, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 0.92, sodium: 1.42, sugar: 0.56, protein: 0.88, fiber: 0.28 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    portabellaMushroom: ingredientFactory('Portabella Mushroom', {
+        products: [
+            {
+                brand: 'Phillips Mushroom Farms', variant: 'Organic Portabella Mushroom Caps (14 oz)', size: 14, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 7.39, link: 'https://www.amazon.com/dp/B07FTTPJPG' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 14, servingSize: 1, calories: 6.24, fat: 0.1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1.1, sodium: 2.55, sugar: 0.71, protein: 0.6, fiber: 0.37 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    greenPeas: ingredientFactory('Green Peas (Frozen)', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Green Peas No Salt Added (Frozen, 16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.89, link: 'https://www.amazon.com/dp/B074H4SHTD' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 5, servingSize: 0.5, calories: 70, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 12, sodium: 0, sugar: 4, protein: 4, fiber: 4 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    sweetCorn: ingredientFactory('Sweet Corn (Frozen)', {
+        products: [
+            {
+                brand: 'Cascadian Farm', variant: 'Organic Sweet Corn (Frozen, 10 oz)', size: 10, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.99, link: 'https://www.amazon.com/dp/B000REL6V6' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3.33, servingSize: 0.75, calories: 90, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 19, sodium: 0, sugar: 4, protein: 3, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    greekYogurt: ingredientFactory('Greek Yogurt', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Greek Whole Milk Yogurt, Plain (32 oz)', size: 32, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 6.99, link: 'https://www.amazon.com/dp/B07MYG86VS' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 5, servingSize: 0.75, calories: 150, fat: 6, saturatedFat: 3.5, transFat: 0, cholesterol: 0, carbs: 7, sodium: 65, sugar: 5, protein: 16, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    fetaCheese: ingredientFactory('Feta', {
+        products: [
+            {
+                brand: '365', variant: 'Feta Crumbles (6 oz)', size: 6, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 4.49, link: 'https://www.amazon.com/dp/B074JD6HH5' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 6, servingSize: 1, calories: 70, fat: 4, saturatedFat: 2.5, transFat: 0, cholesterol: 15, carbs: 2, sodium: 340, sugar: 0.99, protein: 6, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    cheddarCheese: ingredientFactory('Cheddar', {
+        products: [
+            {
+                brand: 'Cabot', variant: 'Seriously Sharp Cheddar Bar (8 oz)', size: 8, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 2.51, link: 'https://www.amazon.com/dp/B00LN76PC6' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 8, servingSize: 1, calories: 110, fat: 9, saturatedFat: 6, transFat: 0, cholesterol: 30, carbs: 1, sodium: 200, sugar: 0, protein: 7, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    pecorinoRomano: ingredientFactory('Pecorino Romano', {
+        products: [
+            {
+                brand: 'Fulvi', variant: 'Pecorino Romano (wedge, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 16.81, link: 'https://www.amazon.com/dp/B078F7M6GJ' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 90.7, servingSize: 1, calories: 20, fat: 2, saturatedFat: 1, transFat: 0, cholesterol: 5, carbs: 0, sodium: 100, sugar: 0, protein: 1, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    smokedSalmon: ingredientFactory('Smoked Salmon', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Spence', variant: 'Traditional Scottish Style Smoked Salmon (4 oz)', size: 4, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 9.59, link: 'https://www.amazon.com/dp/B010OUFRI0' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 2, servingSize: 2, calories: 130, fat: 8, saturatedFat: 2, transFat: 0, cholesterol: 35, carbs: 0, sodium: 700, sugar: 0, protein: 13, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    turkeyBacon: ingredientFactory('Turkey Bacon', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: '365', variant: 'Organic Sugar-Free Uncured Turkey Bacon (8 oz)', size: 8, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.62, link: 'https://www.amazon.com/dp/B0FBSD9L7B' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 8, servingSize: 1, calories: 45, fat: 2.5, saturatedFat: 0.5, transFat: 0, cholesterol: 20, carbs: 0, sodium: 270, sugar: 0, protein: 6, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    veganButterySpread: ingredientFactory('Vegan Buttery Spread Alternative', {
+        products: [
+            {
+                brand: 'Earth Balance', variant: 'Organic Buttery Whipped Spread (13 oz)', size: 13, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.49, link: 'https://www.amazon.com/dp/B01MZH88DU' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 33, servingSize: 1, calories: 80, fat: 9, saturatedFat: 2.5, transFat: 0, cholesterol: 0, carbs: 0, sodium: 90, sugar: 0, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    nonAlcoholicBeer: ingredientFactory('Non-Alcoholic Beer', {
+        products: [
+            {
+                brand: 'Stella Artois', variant: '0.0 Non-Alcoholic Beer (6 pack, 11.2 fl oz)', size: 6, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 9.99, link: 'https://www.amazon.com/dp/B0BRP8BY8X' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 6, servingSize: 11.2, calories: 59, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 13.2, sodium: 0, sugar: 0, protein: 1.5, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    gingerAle: ingredientFactory('Ginger Ale (Zero Sugar)', {
+        products: [
+            {
+                brand: 'Zevia', variant: 'Zero Sugar Ginger Ale (6 pack, 12 oz)', size: 6, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.59, link: 'https://www.amazon.com/dp/B00C0TEHVC' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 6, servingSize: 12, calories: 0, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    prebioticSoda: ingredientFactory('Prebiotic Soda', {
+        products: [
+            {
+                brand: 'Poppi', variant: 'Cherry Limeade (4 pack, 12 fl oz)', size: 4, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 6.49, link: 'https://www.amazon.com/dp/B0C34QZD1L' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 4, servingSize: 12, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 0, sugar: 5, protein: 0, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Olipop', variant: 'Caramel Apple (12 oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 1.99, link: 'https://www.amazon.com/dp/B0GKD2XP4G' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 12, calories: 50, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 16, sodium: 30, sugar: 5, protein: 0, fiber: 9 },
+                },
+            },
+            {
+                brand: 'Poppi', variant: 'Watermelon (12 oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 2.49, link: 'https://www.amazon.com/dp/B092KKW86T' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 12, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 0, sugar: 5, protein: 0, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Poppi', variant: 'Root Beer (12 oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 2.49, link: 'https://www.amazon.com/dp/B09G9B91J3' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 12, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 35, sugar: 5, protein: 0, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    babyFoodPouch: ingredientFactory('Baby Food Pouch (Meat & Veg)', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Serenity Kids', variant: 'Chicken Organic Pouch (3.5 oz)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.19, link: 'https://www.amazon.com/dp/B07NR6CJLN' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 90, fat: 5, saturatedFat: 1, transFat: 0, cholesterol: 10, carbs: 8, sodium: 60, sugar: 3, protein: 5, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Serenity Kids', variant: 'Grass-Fed Bison, Kabocha Squash & Spinach Organic Pouch (3.5 oz)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.19, link: 'https://www.amazon.com/dp/B07NRKKMRL' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 80, fat: 5, saturatedFat: 1, transFat: 0, cholesterol: 10, carbs: 5, sodium: 25, sugar: 2, protein: 5, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Serenity Kids', variant: 'Beef, Sweet Potato & Kale Organic Pouch (3.5 oz)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.19, link: 'https://www.amazon.com/dp/B07NRCDWGB' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 100, fat: 5, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 10, sodium: 25, sugar: 3, protein: 5, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    soup: ingredientFactory('Prepared Soup', {
+        products: [
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Nana\'s Chicken Noodle Soup (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 6.74, link: 'https://www.amazon.com/dp/B0884VYWR3' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3, servingSize: 1, calories: 80, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 11, sodium: 620, sugar: 2, protein: 7, fiber: 1 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Turkey & Wild Rice Soup (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 6.74, link: 'https://www.amazon.com/dp/B089PMDGR3' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3, servingSize: 1, calories: 190, fat: 8, saturatedFat: 4.5, transFat: 0, cholesterol: 35, carbs: 22, sodium: 720, sugar: 3, protein: 8, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Double Cheddar Broccoli Soup (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 9.99, link: 'https://www.amazon.com/dp/B089PMG9LB' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3, servingSize: 1, calories: 310, fat: 23, saturatedFat: 14, transFat: 1, cholesterol: 75, carbs: 14, sodium: 870, sugar: 3, protein: 13, fiber: 1 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Chile Verde Chicken Soup (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 10.79, link: 'https://www.amazon.com/dp/B09XC2L3DS' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3, servingSize: 1, calories: 159, fat: 7, saturatedFat: 1, transFat: 0, cholesterol: 14.7, carbs: 18, sodium: 629.7, sugar: 4, protein: 7, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Classic Beef Chili (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 7.34, link: 'https://www.amazon.com/dp/B089PMTQ67' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 2.5, servingSize: 1, calories: 300, fat: 17, saturatedFat: 6, transFat: 0, cholesterol: 55, carbs: 25, sodium: 600, sugar: 7, protein: 20, fiber: 9 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    frozenPizza: ingredientFactory('Frozen Pizza', {
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Mushroom with Truffle Sauce Pizza (13.4 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.69, link: 'https://www.amazon.com/dp/B0CNS3V1CM' }],
+                nutrition: {
+                    [u.gram.name]: { servings: 3, servingSize: 126, calories: 310, fat: 13, saturatedFat: 4.5, transFat: 0, cholesterol: 20, carbs: 37, sodium: 550, sugar: 1, protein: 12, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Caulipower', variant: 'Cheese Lovers Cauliflower Crust Pizza (11.1 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.74, link: 'https://www.amazon.com/dp/B0B9J5DXP6' }],
+                nutrition: {
+                    [u.gram.name]: { servings: 2, servingSize: 157, calories: 400, fat: 18, saturatedFat: 7, transFat: 0, cholesterol: 55, carbs: 46, sodium: 630, sugar: 4, protein: 14, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Caulipower', variant: 'Veggie Cauliflower Crust Pizza (10.9 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.74, link: 'https://www.amazon.com/dp/B0747V9FBB' }],
+                nutrition: {
+                    [u.gram.name]: { servings: 2, servingSize: 165, calories: 310, fat: 14, saturatedFat: 4, transFat: 0, cholesterol: 0, carbs: 37, sodium: 500, sugar: 2, protein: 10, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Burrata Pesto Pizza (13.5 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.69, link: 'https://www.amazon.com/dp/B0CNS4KYFR' }],
+                nutrition: {
+                    [u.gram.name]: { servings: 3, servingSize: 128, calories: 330, fat: 15, saturatedFat: 5, transFat: 0, cholesterol: 15, carbs: 38, sodium: 620, sugar: 2, protein: 11, fiber: 3 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    tacoShell: ingredientFactory('Taco Shells', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Blue Corn Taco Shells (5.5 oz)', size: 12, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B074J7QC8R' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 6, servingSize: 2, calories: 120, fat: 7, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 14, sodium: 0, sugar: 0, protein: 2, fiber: 1 },
+                },
+            },
+            {
+                brand: '365', variant: 'Organic Yellow Corn Taco Shells (5.5 oz)', size: 12, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B074H577W3' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 6, servingSize: 2, calories: 120, fat: 7, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 14, sodium: 0, sugar: 0, protein: 2, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    bagel: ingredientFactory('Bagels', {
+        products: [
+            {
+                brand: 'Dave\'s Killer Bread', variant: 'Organic Cinnamon Raisin Remix Bagels (5 ct)', size: 5, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 6.39, link: 'https://www.amazon.com/dp/B01N5I0QS2' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 5, servingSize: 1, calories: 270, fat: 3, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 51, sodium: 400, sugar: 11, protein: 12, fiber: 3 },
+                },
+            },
+            {
+                brand: '365', variant: 'Everything Bagels (6 ct, 18 oz)', size: 6, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 3.19, link: 'https://www.amazon.com/dp/B0DPXJWSQD' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 6, servingSize: 1, calories: 240, fat: 2, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 44, sodium: 280, sugar: 3, protein: 8, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    crescentRoll: ingredientFactory('Crescent Rolls', {
+        products: [
+            {
+                brand: 'Immaculate Baking Company', variant: 'Organic Crescent Rolls (8 oz, 8 ct)', size: 8, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.34, link: 'https://www.amazon.com/dp/B07N3F2PDV' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 8, servingSize: 1, calories: 90, fat: 3, saturatedFat: 1.5, transFat: 0, cholesterol: 0, carbs: 13, sodium: 300, sugar: 2, protein: 1, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    cinnamonRoll: ingredientFactory('Cinnamon Rolls', {
+        products: [
+            {
+                brand: 'Immaculate Baking Company', variant: 'Organic Gingerbread Cinnamon Rolls with Icing (5 ct, 17.5 oz)', size: 5, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 6, link: 'https://www.amazon.com/dp/B0FG8FZFSZ' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 5, servingSize: 1, calories: 330, fat: 12, saturatedFat: 5, transFat: 0, cholesterol: 0, carbs: 53, sodium: 710, sugar: 24, protein: 4, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    croissant: ingredientFactory('Croissants', {
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Frozen Mini Butter Croissants (12 ct, 11 oz)', size: 12, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.44, link: 'https://www.amazon.com/dp/B0HCNRFW2W' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 12, servingSize: 1, calories: 130, fat: 7, saturatedFat: 4.5, transFat: 0, cholesterol: 25, carbs: 14, sodium: 135, sugar: 2, protein: 3, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    cupcake: ingredientFactory('Cupcake', {
+        products: [
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Carrot Cupcake, Vegan (3 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 3.29, link: 'https://www.amazon.com/dp/B0DTB3RP54' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 380, fat: 20, saturatedFat: 4, transFat: 0, cholesterol: 0, carbs: 48, sodium: 240, sugar: 34, protein: 3, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    pretzelCrisps: ingredientFactory('Pretzel Crisps', {
+        products: [
+            {
+                brand: 'Snack Factory', variant: 'Brioche Pretzel Crisps (7.2 oz)', size: 7.2, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 3.27, link: 'https://www.amazon.com/dp/B0DCQJBDFK' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 7, servingSize: 1, calories: 110, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 23, sodium: 220, sugar: 2, protein: 3, fiber: 0.5 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    cereal: ingredientFactory('Cereal', {
+        products: [
+            {
+                brand: 'Food for Life', variant: 'Ezekiel 4:9 Organic Sprouted Cinnamon Raisin (16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 8.49, link: 'https://www.amazon.com/dp/B000VK9VY0' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 8, servingSize: 0.5, calories: 190, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 41, sodium: 160, sugar: 8, protein: 7, fiber: 5 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    frozenWaffles: ingredientFactory('Frozen Waffles', {
+        products: [
+            {
+                brand: 'Van\'s', variant: 'Power Grains Waffles (9 oz)', size: 6, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.69, link: 'https://www.amazon.com/dp/B00CJ5U2IE' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 3, servingSize: 2, calories: 200, fat: 7, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 26, sodium: 170, sugar: 6, protein: 10, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    fruitNutCrisps: ingredientFactory('Fruit & Nut Crisps', {
+        products: [
+            {
+                brand: 'Raincoast Crisps', variant: 'Rosemary Raisin Pecan (5.3 oz)', size: 5.3, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 7.19, link: 'https://www.amazon.com/dp/B0781225KS' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 10, servingSize: 3, calories: 70, fat: 2.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 9, sodium: 90, sugar: 3, protein: 2, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    tacoSeasoning: ingredientFactory('Taco Seasoning Mix', {
+        products: [
+            {
+                brand: 'Simply Organic', variant: 'Mild Taco Seasoning Mix (1 oz)', size: 1, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 1.99, link: 'https://www.amazon.com/dp/B06X9TWZHM' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 4, servingSize: 1, calories: 20, fat: 0.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 4, sodium: 310, sugar: 1, protein: 1, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    plantBasedWings: ingredientFactory('Plant-Based Chicken Wings (Frozen)', {
+        products: [
+            {
+                brand: 'Daring', variant: 'Plant-Based Buffalo Chicken Wings (8 oz)', size: 8, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 5.39, link: 'https://www.amazon.com/dp/B0BC26YRDT' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 3, servingSize: 6, calories: 170, fat: 8, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 17, sodium: 760, sugar: 0, protein: 9, fiber: 4 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    plantBasedSteak: ingredientFactory('Plant-Based Steak (Frozen)', {
+        products: [
+            {
+                brand: 'Chunk', variant: 'Plant Based Steaks (2 ct, 8 oz)', size: 2, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 10.49, link: 'https://www.amazon.com/dp/B0G7LRDGZV' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 1, calories: 160, fat: 4.5, saturatedFat: 3.5, transFat: 0, cholesterol: 0, carbs: 4, sodium: 220, sugar: 0, protein: 25, fiber: 3 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    blueZonesSpicySweetHawaiianBowl: ingredientFactory('Blue Zones Kitchen Spicy Sweet Hawaiian Bowl', {
+        products: [
+            {
+                brand: 'Blue Zones Kitchen', variant: 'Spicy Sweet Hawaiian Bowl (8.5 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.96, link: 'https://www.amazon.com/dp/B0F24SJSRT' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 250, fat: 9, saturatedFat: 4.5, transFat: 0, cholesterol: 0, carbs: 35, sodium: 430, sugar: 6, protein: 10, fiber: 8 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    blueZonesGingerSesameBowl: ingredientFactory('Blue Zones Kitchen Ginger Sesame Bowl', {
+        products: [
+            {
+                brand: 'Blue Zones Kitchen', variant: 'Ginger Sesame Bowl (8 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.96, link: 'https://www.amazon.com/dp/B0CDZL6QSD' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 240, fat: 7, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 35, sodium: 460, sugar: 5, protein: 11, fiber: 7 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    saladKit: ingredientFactory('Salad Kit', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Kale Caesar Salad Kit (9.25 oz)', size: 9.25, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.99, link: 'https://www.amazon.com/dp/B07B66G7MT' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 2, servingSize: 1, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 5, sodium: 15, sugar: 2, protein: 2, fiber: 2 },
+                },
+            },
+            {
+                brand: '365', variant: 'Organic Classic Caesar Salad Kit (7.8 oz)', size: 7.8, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.19, link: 'https://www.amazon.com/dp/B08TZBCD7R' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 2, servingSize: 1, calories: 10, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 2, sodium: 5, sugar: 0.99, protein: 0.99, fiber: 1 },
+                },
+            },
+            {
+                brand: 'Ark Foods', variant: 'Chopped Taco Truck Salad Kit (9 oz)', size: 9, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 4.49, link: 'https://www.amazon.com/dp/B0DJFQ9WJN' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 2.5, servingSize: 1, calories: 180, fat: 14, saturatedFat: 2.5, transFat: 0, cholesterol: 15, carbs: 11, sodium: 200, sugar: 3, protein: 4, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Gotham Greens', variant: 'Caesar Salad Kit (6.35 oz)', size: 6.35, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 5.49, link: 'https://www.amazon.com/dp/B0D84DFBF1' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 390, fat: 33, saturatedFat: 8, transFat: 0, cholesterol: 45, carbs: 14, sodium: 690, sugar: 4, protein: 12, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Kinder's organic wing sauce, per 1 tbsp (17 g).
+    wingSauce: ingredientFactory('Wing Sauce', {
+        products: [
+            {
+                brand: 'Kinder\'s', variant: 'Organic Bourbon Peach BBQ Wing Sauce (15.2 oz)', size: 15.2, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 8.49, link: 'https://www.amazon.com/dp/B0DGHQ81H2' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 25, servingSize: 1, calories: 30, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 150, sugar: 7, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    kombucha: ingredientFactory('Kombucha', {
+        products: [
+            {
+                brand: 'Health-Ade', variant: 'Organic Berry Lemonade Kombucha (16 fl oz bottle)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.19, link: 'https://www.amazon.com/dp/B09RQK2BYQ' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 80, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 17, sodium: 0, sugar: 16, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    tortillaChips: ingredientFactory('Tortilla Chips', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Restaurant Style White Corn Tortilla Chips (14 oz)', size: 14, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.99, link: 'https://www.amazon.com/dp/B07NQVC7VR' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 14, servingSize: 1, calories: 140, fat: 7, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 18, sodium: 65, sugar: 0, protein: 2, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    sparklingWhiteTea: ingredientFactory('Sparkling White Tea', {
+        products: [
+            {
+                brand: 'TÖST', variant: 'Rosé Ginger & Elderberry Sparkling White Tea (25.4 fl oz)', size: 25.4, sizeUnit: u.fluidOunce,
+                listings: [{ store: stores.wholeFoods, price: 6.99, link: 'https://www.amazon.com/dp/B091GPJRLX' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 3.175, servingSize: 8, calories: 40, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 9, sodium: 0, sugar: 9, protein: 0, fiber: 0 },
+                },
+            },
+            {
+                brand: 'TÖST', variant: 'White Cranberry Ginger & Spice Sparkling White Tea (750 ml)', size: 25.4, sizeUnit: u.fluidOunce,
+                listings: [{ store: stores.wholeFoods, price: 6.99, link: 'https://www.amazon.com/dp/B07GVVRM35' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 3.175, servingSize: 8, calories: 45, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 11, sodium: 0, sugar: 11, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Goodles mac & cheese boxes. Label values are per serving of dry mix (about 2.6 oz / 75 g); servingSize is the fraction of a box per serving.
+    goodlesMacAndCheese: ingredientFactory('Goodles Assortment', {
+        products: [
+            {
+                brand: 'Goodles', variant: 'Down The Hatch Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0BPTPKKDJ' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 570, sugar: 5, protein: 14, fiber: 8 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Wild Wild Pesto Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0GSHB8Z9J' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 45, sodium: 650, sugar: 4, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Twirly Hot Shot / Hotshot Jackpot Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0GV19GPQC' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 3.5, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 690, sugar: 5, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Twist My Parm Asiago & Parmesan Spirals Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B09Y54W719' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 47, sodium: 630, sugar: 4, protein: 14, fiber: 6 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Vegan Is Believin\' Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.79, link: 'https://www.amazon.com/dp/B0B1SQ2WSY' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 3.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 49, sodium: 530, sugar: 3, protein: 12, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Twirly Alfredo Heights Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0GVVKSNSD' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4.5, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 46, sodium: 680, sugar: 3, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Shella Good Aged White Cheddar & Shells Mac (6 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B09RV1ZH11' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2.5, servingSize: 0.4, calories: 260, fat: 4, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 46, sodium: 590, sugar: 6, protein: 14, fiber: 6 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Smokey Dokey Mac & Cheese (6 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0CP4M1Y4L' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2.5, servingSize: 0.4, calories: 260, fat: 3.5, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 600, sugar: 5, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Dreamy Creamy Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0DPGP3CGR' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 270, fat: 5, saturatedFat: 2.5, transFat: 0, cholesterol: 15, carbs: 46, sodium: 620, sugar: 3, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Here Comes Truffle Mac & Cheese (6 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.79, link: 'https://www.amazon.com/dp/B0BPTXRFRN' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2.5, servingSize: 0.4, calories: 260, fat: 3.5, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 600, sugar: 5, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Thrilled Cheese Mac & Cheese (listed 6 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0F7RRBKN8' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 610, sugar: 4, protein: 14, fiber: 7 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    jerky: ingredientFactory('Jerky', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Krave', variant: 'Wagyu Garlic Truffle Beef Jerky (2.1 oz)', size: 2.1, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 8.29, link: 'https://www.amazon.com/dp/B0D1KLCLP5' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 2, servingSize: 1, calories: 70, fat: 2, saturatedFat: 0.5, transFat: 0, cholesterol: 25, carbs: 2, sodium: 400, sugar: 2, protein: 10, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Archer', variant: 'Original Bison Jerky (2 oz)', size: 2, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 5.61, link: 'https://www.amazon.com/dp/B0CSPQJ6P3' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 1, servingSize: 2, calories: 140, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 50, carbs: 12, sodium: 770, sugar: 8, protein: 19, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    reducedFatMilk: ingredientFactory('Reduced-Fat (2%) Milk', {
+        products: [
+            {
+                brand: '365', variant: 'Reduced Fat 2% Milk (32 fl oz)', size: 32, sizeUnit: u.fluidOunce,
+                listings: [{ store: stores.wholeFoods, price: 2.29, link: 'https://www.amazon.com/dp/B074VDB4V4' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 4, servingSize: 1, calories: 130, fat: 5, saturatedFat: 3, transFat: 0, cholesterol: 20, carbs: 12, sodium: 130, sugar: 12, protein: 8, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Spindrift sparkling water, one 16 fl oz can per serving.
+    sparklingWater: ingredientFactory('Sparkling Water', {
+        products: [
+            {
+                brand: 'Spindrift', variant: 'Cherry Sparkling Water (16 fl oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 2.29, link: 'https://www.amazon.com/dp/B0HFP56Y6W' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 16, calories: 28, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 6, sodium: 0, sugar: 4, protein: 0, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Spindrift', variant: 'Island Punch Sparkling Water (16 fl oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 2.29, link: 'https://www.amazon.com/dp/B0HFP3327H' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 16, calories: 18, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 4, sodium: 0, sugar: 2, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    greekYogurtDrink: ingredientFactory('Greek Yogurt Drink', {
+        products: [
+            {
+                brand: 'Chobani', variant: 'Lowfat 20g Protein Greek Yogurt Drink, Peaches & Cream (10 fl oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 3.79, link: 'https://www.amazon.com/dp/B0DLZNSM6F' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 160, fat: 3, saturatedFat: 2, transFat: 0, cholesterol: 20, carbs: 14, sodium: 115, sugar: 11, protein: 20, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    ham: ingredientFactory('Sliced Ham', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'North Country Smokehouse', variant: 'Organic Applewood Smoked Ham, sliced (6 oz)', size: 6, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 8.29, link: 'https://www.amazon.com/dp/B07XCXXD8S' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 3, servingSize: 2, calories: 50, fat: 0.6, saturatedFat: 0.5, transFat: 0, cholesterol: 30, carbs: 1, sodium: 440, sugar: 0, protein: 12, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    raspberry: ingredientFactory('Raspberries', {
+        products: [
+            {
+                brand: 'Organic', variant: 'Organic Red Raspberries (6 oz)', size: 6, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.99, link: 'https://www.amazon.com/dp/B0031Q80UM' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 1.38, servingSize: 1, calories: 64, fat: 0.8, saturatedFat: 0.02, transFat: 0, cholesterol: 0, carbs: 15, sodium: 1.2, sugar: 5.44, protein: 1.48, fiber: 8 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    salsa: ingredientFactory('Salsa', {
+        products: [
+            {
+                brand: 'Jalapa Jar', variant: 'Medium Brooklyn Blend Salsa (16 oz)', size: 16, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 9.49, link: 'https://www.amazon.com/dp/B072YX84R2' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 16, servingSize: 2, calories: 10, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 2, sodium: 230, sugar: 1, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    superShrooms: ingredientFactory('Super Shrooms', {
+        products: [{
+            brand: 'Blueprint', variant: 'Mushroom coffee', listings: [{ price: 29 }], size: 30, sizeUnit: u.unit,
+            nutrition: scoop(15, 4, 50, 2),
+        }],
     }),
 
 };
@@ -5246,13 +7127,13 @@ registerGroup('Breakfast', [
         const WHISKED = bowl.result;
         const EGG     = i.egg(3, u.unit);
 
-        s(pan.preheat(300));
+        s(pan.preheat(300, 700));
         s(instruction('Flick a wet finger at the pan to test - the droplet should bead and skitter rather than vanish instantly. If it violently sprays everywhere, the pan is too hot - lower the temperature briefly', { equipment: [pan.name] }));
         const OIL         = i.oliveOil(1.5, u.tsp);
         s(pan.addOil(OIL));
         s(pan.heatUp(OIL));
 
-        s(pan.setTemp(250));
+        s(pan.setTemp(250, 700));
         s(bowl.transfer(pan, [WHISKED]));
         s(Timer.set(18, 's', "Don't touch - let the bottom begin to set", { equipment: [pan.name], ingredients: [WHISKED] }));
         s(instruction(`Gently push the cooked ${formatIngredient(WHISKED)} toward the center with a silicone spatula, tilting the pan so uncooked egg runs into the empty areas`, { equipment: [pan.name], ingredients: [WHISKED, EGG] }));
@@ -5364,6 +7245,7 @@ withPlan(createRecipe(
         }));
         s(Timer.set(2, 'h', 'Refrigerate for at least 2 hours', { equipment: [pan.name] }));
         s(instruction('Cut into 10 equal bars'));
+        s(useByLabel(14));
         s(info('No baking needed. Since the bars use water, not milk, they stay shelf-stable. If they are soft, chill them longer before cutting.'));
 
         return steps;
@@ -5494,6 +7376,7 @@ registerRecipe(withPlan(createRecipe(
             ingredients: [BLENDED],
         }));
         s(instruction('Taste and adjust seasoning if needed, then cap and refrigerate'));
+        s(useByLabel(14));
         return steps;
     })(),
     'Sauces',
@@ -5649,17 +7532,17 @@ registerGroup('Dinner', [
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
 
-        s(pan.preheat(350));
+        s(pan.preheat(350, 700));
         s(pan.add([
             i.avocadoOil(1, u.spray),
             [SAUSAGES, 'add in a single layer'],
         ]));
-        s(pan.cook('Sear first side, uncovered - golden crust, no lid', time.minutes(5), 325));
+        s(pan.cook('Sear first side, uncovered - golden crust, no lid', time.minutes(5), 325, 700));
         s(pan.flip());
-        s(pan.cook('Sear second side, uncovered - golden crust, no lid', time.minutes(5), 325));
+        s(pan.cook('Sear second side, uncovered - golden crust, no lid', time.minutes(5), 325, 700));
         s(instruction(`Cover the pan with the lid over ${formatIngredient(SAUSAGES)}`, { equipment: [pan.name], ingredients: [SAUSAGES] }));
-        s(pan.cook('Cook with the lid on until the sausages reach 165°F in the center', time.minutes(6), 325));
-        s(Timer.gate('Are the sausages at least 165°F in the center?', 2, 'm', { ingredients: [SAUSAGES], equipment: [pan.name] }));
+        s(pan.cook(`Cook with the lid on until the sausages reach ${donenessTemps.chicken} in the center`, time.minutes(6), 325, 700));
+        s(Timer.gate('Are the sausages at least {temp} in the center?', 2, 'm', { doneness: 'chicken', ingredients: [SAUSAGES], equipment: [pan.name] }));
         s(instruction('Remove the lid and rest the sausages 5 minutes before serving', { equipment: [pan.name], ingredients: [SAUSAGES] }));
         s(Timer.set(5, 'm', 'Rest before serving', { equipment: [pan.name], ingredients: [SAUSAGES] }));
 
@@ -5675,19 +7558,19 @@ registerGroup('Dinner', [
         const s = (...newSteps) => steps.push(...newSteps);
 
         s(pan.add([i.avocadoOil(1, u.spray), i.abbotPeaItalianSausage(1, u.bag)]));
-        s(pan.cook('Cook sausage', time.minutes(5), 5));
+        s(pan.cook('Cook sausage', time.minutes(5), 5, 700));
         s(pot.add([i.water(30, u.ounce)]));
         s(pot.cook('Bring water to boil', time.minutes(6), 9));
         s(pot.add([
             i.avocadoOil(1, u.spray),
             [i.lentilSpaghetti(8, u.ounce), 'break into 3 even sections first'],
         ]));
-        s(pan.cook('Continue cooking sausage', time.minutes(10), 7));
+        s(pan.cook('Continue cooking sausage', time.minutes(10), 7, 700));
         s(pot.cook('Cook spaghetti (first half)', time.minutes(7), 7));
         s(pot.stir());
         s(pot.cook('Cook spaghetti (second half)', time.minutes(7), 7));
         s(pan.add([i.spaghettiSauce(1, u.bag)]));
-        s(pan.cook('Simmer sauce with sausage', time.minutes(5) * 60, 7));
+        s(pan.cook('Simmer sauce with sausage', time.minutes(5), 7, 700));
 
         return steps;
     })()),
@@ -5852,16 +7735,16 @@ registerGroup('Dinner', [
         ]));
         s(seasoningBowl.mix());
         s(instruction(`Season ${formatIngredient(THIGHS)} on both sides with seasoning mixture`, { ingredients: [THIGHS] }));
-        s(pan.preheat(325));
+        s(pan.preheat(325, 700));
         const OIL = i.avocadoOil(1, u.spray);
         s(...pan.spray(OIL, { heatUp: true }));
         s(pan.add([[THIGHS, 'smooth side down']]));
         s(instruction('Place lid fully on pan', { equipment: [pan.name] }));
-        s(pan.cook('Cook first side, covered - do not move', time.minutes(6), 325));
+        s(pan.cook('Cook first side, covered - do not move', time.minutes(6), 325, 700));
         s(pan.flip());
-        s(pan.cook('Cook second side, covered', time.minutes(6), 325));
+        s(pan.cook('Cook second side, covered', time.minutes(6), 325, 700));
         s(instruction('Remove lid', { equipment: [pan.name] }));
-        s(Timer.gate('Is the thickest thigh at least 175°F?', 2, 'm', { ingredients: [THIGHS], equipment: [pan.name] }));
+        s(Timer.gate('Is the thickest thigh at least {temp}?', 2, 'm', { doneness: 'chickenThighs', ingredients: [THIGHS], equipment: [pan.name] }));
         s(Timer.set(5, 'm', `Rest ${THIGHS.name} before eating`, { ingredients: [THIGHS], equipment: [pan.name] }));
 
         return steps;
@@ -5936,13 +7819,13 @@ registerGroup('Dinner', [
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
 
-        s(pan.preheat(320));
+        s(pan.preheat(320, 700));
         s(...pan.spray(OIL, { heatUp: true }));
         s(pan.add([[BURGER, 'both frozen, straight from the freezer']]));
-        const firstCook  = pan.cook('Cook first side - both burgers at once', time.minutes(5), 320);
+        const firstCook  = pan.cook('Cook first side - both burgers at once', time.minutes(5), 320, 700);
         s(firstCook);
         s(pan.flip());
-        const secondCook = pan.cook('Cook second side - both burgers at once', time.minutes(5), 320);
+        const secondCook = pan.cook('Cook second side - both burgers at once', time.minutes(5), 320, 700);
         s(secondCook);
         // Unlock the onion slicing the moment the second side's cook timer starts, but
         // don't wait for it to finish - the cutter can prep while the burgers cook.
@@ -5955,7 +7838,7 @@ registerGroup('Dinner', [
         s(instruction(`Place ${formatIngredient(BUN)} cut-side down on the pan`, {
             equipment: [pan.name], ingredients: [BUN],
         }));
-        s(pan.cook('Toast buns cut-side down until golden and crisp', time.minutes(1), 320));
+        s(pan.cook('Toast buns cut-side down until golden and crisp', time.minutes(1), 320, 700));
 
         s(instruction(`Assemble burger on ${formatIngredient(BUN)} with ${formatIngredient(MUSTARD)}, ${formatIngredient(ONION)}, ${formatIngredient(PICKLE)}, and ${formatIngredient(BURGER)}`, {
             ingredients: [BUN, MUSTARD, ONION, PICKLE, BURGER],
@@ -6015,10 +7898,12 @@ registerGroup('Dinner', [
             ingredients: [i.oliveOil(1, u.spray)],
         }));
 
+        s(oven.preheat(375));
         s(oven.cook('Bake until golden and set', time.minutes(15), 375));
         s(instruction('Flip the patties', { equipment: [oven.name] }));
         s(oven.cook('Bake until edges are golden', time.minutes(10), 375));
         s(Timer.gate('Are the edges golden?', 2, 'm', { equipment: [oven.name] }));
+        s(useByLabel(4, { freezerMonths: 1 }));
 
         return steps;
     })()), { planMinutes: 20, portable: false, prepMinutes: 25, perishableDays: 4 }),
@@ -6055,14 +7940,14 @@ registerGroup('Dinner', [
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
 
-        s(info('For a 2 lb pork shoulder. Set the NuWave to 375°F, brown the pork uncovered, then cook it covered at 225°F for 2–3 hours until it hits 195–205°F inside.'));
+        s(info(`For a 2 lb pork shoulder. Set the NuWave to 375°F, brown the pork uncovered, then cook it covered at 225°F for 2–3 hours until it hits ${donenessTemps.porkShoulder} inside.`));
 
-        s(pan.setTemp(375));
+        s(pan.setTemp(375, 700));
         s(pan.addOil(i.avocadoOil(1, u.spray), 'a little oil for browning'));
         s(pan.add([[PORK, 'brown uncovered, 3–5 minutes per side']]));
-        s(pan.cook('Brown first side, uncovered', time.minutes(5), 375));
+        s(pan.cook('Brown first side, uncovered', time.minutes(5), 375, 700));
         s(pan.flip());
-        s(pan.cook('Brown second side, uncovered', time.minutes(5), 375));
+        s(pan.cook('Brown second side, uncovered', time.minutes(5), 375, 700));
 
         s(pan.add([
             [i.water(1.5, u.cup), 'or broth, a third to halfway up the meat'],
@@ -6073,17 +7958,17 @@ registerGroup('Dinner', [
         ], 'season the liquid - no extra salt, the pork is already salted'));
 
         s(instruction('Bring to a gentle simmer, put the lid on', { equipment: [pan.name] }));
-        s(pan.setTemp(225));
+        s(pan.setTemp(225, 700));
         s(instruction('If you need to keep a few slow bubbles going, go up toward 275°F', { equipment: [pan.name] }));
-        s(pan.cook('Cook covered', time.minutes(90), 225));
+        s(pan.cook('Cook covered', time.minutes(90), 225, 700));
         s(Timer.gate('Has it cooked at least 1.5 hours?', 30, 'm', { equipment: [pan.name], ingredients: [PORK] }));
         s(instruction(`Turn ${formatIngredient(PORK)} and add water if it gets low`, { equipment: [pan.name], ingredients: [PORK, i.water(1, u.cup)] }));
-        s(pan.cook('Cook covered, second half', time.minutes(60), 225));
+        s(pan.cook('Cook covered, second half', time.minutes(60), 225, 700));
         s(Timer.gate('Can a fork twist easily in the meat?', 15, 'm', { equipment: [pan.name], ingredients: [PORK] }));
-        s(instruction(`Check the center temperature - it should read 195–205°F. Add water if it gets low`, {
+        s(instruction(`Check the center temperature - it should read ${donenessTemps.porkShoulder}. Add 1 cup of water if it gets low`, {
             equipment: [pan.name], ingredients: [PORK, i.water(1, u.cup)],
         }));
-        s(Timer.gate('Is the pork at 195–205°F in the center?', 15, 'm', { equipment: [pan.name], ingredients: [PORK] }));
+        s(Timer.gate('Is the pork at {temp} in the center?', 15, 'm', { doneness: 'porkShoulder', equipment: [pan.name], ingredients: [PORK] }));
         s(Timer.set(10, 'm', 'Rest before serving', { equipment: [pan.name], ingredients: [PORK] }));
 
         return steps;
@@ -6121,44 +8006,100 @@ registerGroup('Dinner', [
             s(Timer.set(15, 'm', 'Simmer at 215°F until the berries pop - start checking at 10 minutes', { equipment: [pot.name], ingredients: [CRANBERRIES, SUGAR, ORANGE_JUICE, WATER, ZEST, SALT] }));
             s(Timer.gate('Have the berries popped?', 3, 'm', { equipment: [pot.name], ingredients: [CRANBERRIES, SUGAR, ORANGE_JUICE, WATER, ZEST, SALT] }));
             s(Timer.set(30, 'm', 'Let cool until lukewarm or room temperature (about 30 minutes)', { equipment: [pot.name], ingredients: [CRANBERRIES, SUGAR, ORANGE_JUICE, WATER, ZEST, SALT] }));
+            s(instruction('Portion into containers'));
+            s(useByLabel(10));
 
             return steps;
         })(),
     ), { planMinutes: 15, portable: false, prepMinutes: 30, perishableDays: 10 }),
+
+    createRecipe('spaghetti-nuwave-pan', 'Spaghetti on a NuWave Pan', (() => {
+        const pan      = e.pan();
+        const colander = e.colander();
+        /** @type {Step[]} */
+        const steps = [];
+        /** @param {...Step} newSteps */
+        const s = (...newSteps) => steps.push(...newSteps);
+
+        const WATER     = i.water(40, u.ounce);
+        const SALT      = i.seaSalt(0.5, u.tsp);
+        const SPAGHETTI = i.spaghetti(8, u.ounce);
+        const OIL       = i.oliveOil(1, u.tbsp);
+        const GARLIC    = i.garlicClove(2, u.unit);
+        const SAUCE     = i.spaghettiSauce(1.5, u.cup);
+        const PEPPER    = i.blackPepper(0.25, u.tsp);
+        const CHEESE    = i.romanoParmigiano(0, u.none);
+        const BASIL     = i.freshBasil(2, u.tbsp);
+
+        s(info('Serves 2. Boil the spaghetti in 40 oz of water on the NuWave pan, drain it, then toss it with a quick garlic marinara made in the same pan.'));
+        s(info('Wattage: 1500W at 575°F for the 10-minute boil-up and the 13-minute pasta cook; the sauce finishes at 300°F and 700W, the default Nicholas uses on the NuWave.'));
+
+        // Start: water, lid on, 575°F - before any pasta steps.
+        s(pan.add([WATER], 'fill the NuWave pan with 40 oz water'));
+        s(instruction('Place lid fully on pan', { equipment: [pan.name] }));
+        s(pan.setTemp(575, 1500));
+        s(instruction('Bring the water to a boil at 575°F with the lid on', { equipment: [pan.name], ingredients: [WATER] }));
+        s(Timer.set(10, 'm', 'Bring the water to a boil with the lid on', { equipment: [pan.name], ingredients: [WATER] }));
+
+        s(instruction('Remove the lid', { equipment: [pan.name] }));
+        s(pan.add([SALT, [SPAGHETTI, 'break in half if needed so it lies flat in the pan']], 'gently separate with tongs'));
+        s(pan.cook('Cook the spaghetti, stirring with tongs every minute or so so it does not stick', time.minutes(13), 575, 1500));
+        s(Timer.gate('Is the spaghetti al dente?', 1, 'm', { equipment: [pan.name], ingredients: [SPAGHETTI] }));
+        s(instruction(`Drain ${formatIngredient(SPAGHETTI)} in the colander, reserving about 1/4 cup of the pasta water, and set the spaghetti aside`, {
+            equipment: [pan.name, colander.name],
+            ingredients: [SPAGHETTI, WATER],
+        }));
+
+        s(pan.addOil(OIL, 'pour out any water left in the pan first'));
+        s(pan.setTemp(300, 700));
+        s(pan.cook('Warm the olive oil', time.seconds(30), 300, 700));
+        s(pan.add([[GARLIC, 'minced']]));
+        s(pan.cook('Sauté the garlic until fragrant, about 30-60 seconds - do not let it brown', time.seconds(45), 300, 700));
+        s(pan.add([SAUCE, PEPPER, [CHEESE, 'cheese, amount unspecified / to taste'], [i.oliveOil(1, u.tsp), 'a few splashes, right after the sauce and cheese']]));
+        s(pan.cook('Simmer the sauce', time.minutes(3), 300, 700));
+        s(pan.add([[SPAGHETTI, 'drained']]));
+        s(instruction(`Toss ${formatIngredient(SPAGHETTI)} in the sauce until coated, adding a splash of the reserved pasta water if it looks dry`, {
+            equipment: [pan.name],
+            ingredients: [SPAGHETTI, SAUCE, WATER],
+        }));
+        s(instruction('Turn off the NuWave', { equipment: [pan.name] }));
+        s(pan.add([[BASIL, 'torn, optional']]));
+        s(instruction(`Toss with ${formatIngredient(BASIL)}, then serve`, {
+            equipment: [pan.name],
+            ingredients: [BASIL],
+        }));
+
+        return steps;
+    })(), undefined, 30),
 ]);
 
+/** @param {string} flavor */
+function longevityDrink(flavor) {
+    const mix = i.longevityMix(1, u.unit);
+    mix.defaultVariant = flavor;
+    return [
+        instruction(`Add 1 scoop Blueprint Longevity Mix (${flavor}) to 9 fl oz of water`, { equipment: ['glass'], ingredients: [mix, i.water(9, u.fluidOunce), i.orange(1, u.unit)] }),
+        instruction('Add 1 scoop Blueprint Collagen Peptides', { ingredients: [i.collagenPowder(1, u.unit)] }),
+        instruction('Add 1 scoop (5g) Blueprint Creatine Monohydrate and stir until dissolved', { ingredients: [i.creatine(1, u.unit)] }),
+    ];
+}
+
+/** @param {boolean} [withShrooms] */
+function nuttyPudding(withShrooms) {
+    const steps = [
+        instruction('Have 1 scoop Blueprint longevity protein on hand', { ingredients: [i.longevityProtein(1, u.unit)] }),
+        instruction('Have 1 scoop Blueprint blueberry nut mix on hand', { ingredients: [i.blueberryNutMix(1, u.unit)] }),
+        instruction('Take 2 shots of Blueprint olive oil', { ingredients: [i.oliveOil(2, u.shot)] }),
+    ];
+    if (withShrooms) steps.push(instruction('Have 1 scoop Blueprint Super Shrooms on hand', { ingredients: [i.superShrooms(1, u.unit)] }));
+    return steps;
+}
+
 registerGroup('Blueprint', [
-    withPlan(createRecipe(
-        'protein-nutmix-oliveoil',
-        'Blueprint (Nutty Pudding) - Protein, Nut Mix & Olive Oil',
-        [
-            instruction('Have 1 scoop Blueprint longevity protein on hand', {
-                ingredients: [i.longevityProtein(1, u.unit)],
-            }),
-            instruction('Have 1 scoop Blueprint blueberry nut mix on hand', {
-                ingredients: [i.blueberryNutMix(1, u.unit)],
-            }),
-            instruction('Take 2 shots of Blueprint olive oil', {
-                ingredients: [i.oliveOil(2, u.shot)],
-            }),
-        ],
-    ), { planMinutes: 5, portable: false }),
-    withPlan(createRecipe(
-        'blueprint-longevity-drink',
-        'Blueprint Longevity Drink (Longevity Mix, Collagen, Creatine)',
-        [
-            instruction('Add 1 scoop Blueprint Longevity Mix (Blood Orange) to a glass of water', {
-                equipment: ['glass'],
-                ingredients: [i.longevityMix(1, u.unit), i.water(8, u.fluidOunce), i.orange(1, u.unit)],
-            }),
-            instruction('Add 1 scoop Blueprint Collagen Peptides', {
-                ingredients: [i.collagenPowder(1, u.unit)],
-            }),
-            instruction('Add 1 scoop (5g) Blueprint Creatine Monohydrate and stir until dissolved', {
-                ingredients: [i.creatine(1, u.unit)],
-            }),
-        ],
-    ), { planMinutes: 3, portable: false }),
+    withPlan(createRecipe('protein-nutmix-oliveoil', 'Blueprint (Nutty Pudding) - Protein, Nut Mix & Olive Oil', nuttyPudding()), { planMinutes: 5 }),
+    withPlan(createRecipe('protein-nutmix-oliveoil-super-shrooms', 'Blueprint (Nutty Pudding) - Protein, Nut Mix, Olive Oil & Super Shrooms', nuttyPudding(true)), { planMinutes: 5 }),
+    withPlan(createRecipe('blueprint-longevity-drink', 'Blueprint Longevity Drink (Blood Orange Longevity Mix)', longevityDrink('Blood Orange')), { planMinutes: 3 }),
+    withPlan(createRecipe('blueprint-longevity-drink-raspberry', 'Blueprint Longevity Drink (Raspberry Longevity Mix)', longevityDrink('Raspberry')), { planMinutes: 3 }),
 ]);
 
 registerGroup('Lentils', [
@@ -6179,6 +8120,7 @@ registerGroup('Lentils', [
         s(instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] }));
         s(Timer.set(10, 'm', 'Let lentils cool', { ingredients: [LENTILS] }));
         s(Timer.set(10, 'm', 'Portion cooked lentils into thirds (~139g each) into three stainless steel containers', { equipment: [pot.name], ingredients: [LENTILS] }));
+        s(useByLabel(3));
         s(instruction('Rinse pot and wipe dry with a paper towel (Otherwise Pot Stains)', { equipment: [pot.name] }));
         return steps;
     })()), { planMinutes: 3, portable: true, prepMinutes: 24, perishableDays: 3, sortOrder: 0 }),
@@ -6200,6 +8142,7 @@ registerGroup('Lentils', [
         s(instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] }));
         s(Timer.set(10, 'm', 'Let lentils cool', { ingredients: [LENTILS] }));
         s(instruction('Portion cooked lentils in half (~165g each) into two stainless steel containers', { ingredients: [LENTILS] }));
+        s(useByLabel(3));
         s(instruction('Rinse pot and wipe dry with a paper towel (Otherwise Pot Stains)', { equipment: [pot.name] }));
         return steps;
     })()), { planMinutes: 3, portable: true, prepMinutes: 24, perishableDays: 3, sortOrder: 1, hidden: true }),
@@ -6220,6 +8163,7 @@ registerGroup('Lentils', [
         s(Timer.set(21, 'm', 'Cook lentils', { equipment: [pot.name], ingredients: [LENTILS, WATER] }));
         s(instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] }));
         s(instruction('Portion 65g cooked lentils into stainless steel container', { ingredients: [LENTILS] }));
+        s(useByLabel(3));
         s(instruction('Rinse pot and wipe dry with a paper towel (Otherwise Pot Stains)', { equipment: [pot.name] }));
         return steps;
     })()), { planMinutes: 3, portable: true, prepMinutes: 21, perishableDays: 3, sortOrder: 2 }),
@@ -6239,6 +8183,7 @@ registerGroup('Lentils', [
         s(Timer.set(21, 'm', 'Cook lentils', { equipment: [pot.name], ingredients: [LENTILS, WATER] }));
         s(instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] }));
         s(instruction('Portion 65g cooked lentils into stainless steel container', { ingredients: [LENTILS] }));
+        s(useByLabel(3));
         s(instruction('Rinse pot and wipe dry with a paper towel (Otherwise Pot Stains)', { equipment: [pot.name] }));
         return steps;
     })()), { planMinutes: 3, portable: true, prepMinutes: 21, perishableDays: 3, sortOrder: 3, hidden: true }),
@@ -6336,7 +8281,7 @@ registerRecipe(withPlan(createRecipe(
         }));
 
         s(oven.preheat(400));    // fixed 15 min duration - tap 3× to skip
-        s(nuwave.preheat(325));  // Pan preheat - 2 min - tap 3× to skip
+        s(nuwave.preheat(325, 700));  // Pan preheat - 2 min - tap 3× to skip
 
         s(pan.add([i.oliveOil(1, u.tbsp)]));
         s(cuttingBoard.slice(MUSHROOM));
@@ -6400,7 +8345,133 @@ registerBundle({
     recipeIds: Array(5).fill(DAILY_BLUEPRINT_RECIPE_IDS).flat(),
 });
 
+/** @param {NutritionTotals | NutritionLabel[string] | Record<string, number> | undefined} src */
+function trackerNutrients(src) {
+    if (!src || !Number.isFinite(Number(src.calories))) return null;
+    const n = (/** @type {unknown} */ value, /** @type {string} */ unit) => ({ value: Number.isFinite(Number(value)) ? Number(value) : 0, unit });
+    const fat = 'fat' in src ? src.fat : src.total_fat;
+    const sat = 'saturatedFat' in src ? src.saturatedFat : src.saturated_fat;
+    return {
+        calories: n(src.calories, 'cal'), protein: n(src.protein, 'g'), carbs: n(src.carbs, 'g'),
+        total_fat: n(fat, 'g'), saturated_fat: n(sat, 'g'), fiber: n(src.fiber, 'g'),
+        sugar: n(src.sugar, 'g'), sodium: n(src.sodium, 'mg'),
+    };
+}
+
+/** @param {NutritionLabel | undefined} label */
+function trackerFactsFromLabel(label) {
+    const unit = label && Object.keys(label)[0];
+    const facts = unit ? label[unit] : undefined;
+    const nutrition = trackerNutrients(facts);
+    return nutrition ? { nutrition, serving: `${facts?.servingSize ?? 1} ${unit}` } : null;
+}
+
+/** @param {number} c @param {number} p @param {number} cb @param {number} f @param {number} sf @param {number} fi @param {number} s @param {number} so */
+const nStaple = (c, p, cb, f, sf, fi, s, so) => ({ calories: c, protein: p, carbs: cb, fat: f, saturatedFat: sf, fiber: fi, sugar: s, sodium: so });
+const TRACKER_STAPLE_PARTS = {
+    Blueprint_Bananna_Protein: nStaple(270, 27, 24, 9, 4.5, 7, 7, 160),
+    '4_Kalamata_Olives': nStaple(45, 0, 0, 4.5, 0.5, 0, 0, 190),
+    Blueprint_Cocoa: nStaple(15, 1, 3, 0.5, 0, 1, 0, 0),
+    Blueprint_Blueberry_Nut_Mix: nStaple(70, 1, 8, 4.5, 0.5, 2, 5, 0),
+    Blueprint_Longevity_Protein: nStaple(200, 26, 12, 6, 1, 3, 0, 190),
+    Blueprint_Macadamia_Puree: nStaple(190, 2, 3, 20, 3.5, 2, 1, 25),
+    Blueprint_Olive_Oil_Tbsp: nStaple(120, 0, 0, 14, 2, 0, 0, 0),
+    Blueprint_Longevity_Vitamin_Mix: nStaple(110, 20, 3, 0, 0, 0, 0, 0),
+    '1 Cup Milkadamia Unsweetened': nStaple(40, 1, 0, 3.5, 0.5, 0, 0, 105),
+    medium_avocado: nStaple(240, 3, 12, 22, 3, 10, 1, 10),
+    sixteenth_tsp_salt: nStaple(0, 0, 0, 0, 0, 0, 0, 375),
+};
+/** @param {{ key: string, quantity: number }[]} parts */
+function stapleFromParts(parts) {
+    const totals = { calories: 0, protein: 0, carbs: 0, fat: 0, saturatedFat: 0, fiber: 0, sugar: 0, sodium: 0 };
+    for (const { key, quantity } of parts) {
+        const part = TRACKER_STAPLE_PARTS[/** @type {keyof typeof TRACKER_STAPLE_PARTS} */ (key)];
+        if (!part) continue;
+        for (const nutrient of Object.keys(totals)) totals[/** @type {keyof typeof totals} */ (nutrient)] += (part[/** @type {keyof typeof part} */ (nutrient)] || 0) * quantity;
+    }
+    return totals;
+}
+const TRACKER_STAPLES = [
+    { key: 'bp_longevity_vitamin_mix', name: 'Blueprint Longevity Vitamin Mix', serving: '1 serving', aliases: ['vitamin mix', 'longevity vitamin', 'Blueprint_Longevity_Vitamin_Mix'], nutrition: stapleFromParts([{ key: 'Blueprint_Longevity_Vitamin_Mix', quantity: 1 }]) },
+    { key: 'bp_longevity_protein', name: 'Blueprint Longevity Protein', serving: '1 serving', aliases: ['blueprint protein'], nutrition: stapleFromParts([{ key: 'Blueprint_Longevity_Protein', quantity: 1 }, { key: 'Blueprint_Blueberry_Nut_Mix', quantity: 1 }, { key: 'Blueprint_Cocoa', quantity: 1 }, { key: 'Blueprint_Olive_Oil_Tbsp', quantity: 2 }, { key: 'Blueprint_Macadamia_Puree', quantity: 1 }]) },
+    { key: 'bp_longevity_protein_without_macadamia', name: 'Blueprint Longevity Protein (No Macadamia)', serving: '1 serving', aliases: ['protein no macadamia'], nutrition: stapleFromParts([{ key: 'Blueprint_Longevity_Protein', quantity: 1 }, { key: 'Blueprint_Blueberry_Nut_Mix', quantity: 1 }, { key: 'Blueprint_Cocoa', quantity: 1 }, { key: 'Blueprint_Olive_Oil_Tbsp', quantity: 2 }]) },
+    { key: 'avocado_with_olives', name: 'Medium Avocado + 4 Kalamata Olives', serving: '1 serving', aliases: ['avocado olives', 'kalamata'], nutrition: stapleFromParts([{ key: 'medium_avocado', quantity: 1 }, { key: '4_Kalamata_Olives', quantity: 1 }]) },
+    { key: 'blueprint_bananna_protein', name: 'Blueprint Bananna Protein (With Water)', serving: '1 serving', aliases: ['banana protein', 'bananna'], nutrition: stapleFromParts([{ key: 'Blueprint_Bananna_Protein', quantity: 1 }]) },
+    { key: 'grams_65_black_lentils_dry', name: '365 Organic Black Lentils (65g dry)', serving: '65 g dry', aliases: ['black lentils', '365 lentils'], nutrition: nStaple(260, 20, 45, 2, 0, 14, 0, 0) },
+    { key: 'psyillium_husks', name: 'Tablespoon Whole Foods Organic Psyllium Husks', serving: '1 tbsp', aliases: ['psyllium', 'psyillium'], nutrition: nStaple(20, 0, 8, 0, 0, 7, 0, 0) },
+    { key: 'custom_sweet_grens_super_green_goddess', name: 'Sweet Greens: Super Green Goddess w/Extra Virgin Olive Oil', serving: '1 salad', aliases: ['sweetgreen', 'green goddess'], nutrition: nStaple(415, 11, 35, 26, 0, 0, 0, 0) },
+    { key: 'raspberry_bar', name: 'Raspberry Bar', serving: '1 bar', aliases: ['raspberry'], nutrition: nStaple(160, 9, 4, 12, 0, 1, 1, 190) },
+];
+
+/** @returns {{ products: object[], recipes: object[], staples: object[] }} */
+export function trackerCatalog() {
+    /** @type {any[]} */
+    const products = [];
+    for (const [ingKey, factory] of Object.entries(i)) {
+        let ing;
+        try { ing = factory(1, u.unit); } catch { continue; }
+        const list = ing.products ?? [];
+        const add = (/** @type {string} */ key, /** @type {string} */ name, /** @type {NutritionLabel | undefined} */ label, /** @type {string[]} */ aliases, /** @type {string} */ brand) => {
+            const parsed = trackerFactsFromLabel(label);
+            if (parsed) products.push({ key, name: `${name} (${parsed.serving})`, serving: parsed.serving, kind: 'product', brand, aliases, ...parsed.nutrition });
+        };
+        if (list.length) {
+            list.forEach((product, index) => add(
+                `product:${ingKey}:${index}`,
+                [product.brand, product.variant, ing.name].filter(Boolean).join(' '),
+                product.nutrition || ing.nutrition,
+                [ingKey, ing.name, product.brand, product.variant].filter(/** @returns {alias is string} */ (alias) => Boolean(alias)),
+                product.brand || '',
+            ));
+            if (list.length === 1) {
+                const only = products[products.length - 1];
+                if (only?.key === `product:${ingKey}:0`) only.aliases = [...new Set([...(only.aliases ?? []), `product:${ingKey}`])];
+            }
+        } else add(`product:${ingKey}`, ing.name, ing.nutrition, [ingKey, ing.name], '');
+    }
+    /** @type {object[]} */
+    const recipes = [];
+    for (const recipe of state.recipes.values()) {
+        try {
+            const computed = recipeNutrition(recipe);
+            const nutrition = computed.covered ? trackerNutrients(computed.totals) : null;
+            if (nutrition) recipes.push({ key: `recipe:${recipe.id}`, name: recipe.name, serving: '1 serving', kind: 'recipe', aliases: [recipe.id, recipe.name], ...nutrition });
+        } catch { /* skip incomplete recipes */ }
+    }
+    const staples = TRACKER_STAPLES.map((food) => ({
+        key: food.key, name: food.name, serving: food.serving, kind: 'staple', aliases: food.aliases, ...trackerNutrients(food.nutrition),
+    }));
+    return { products, recipes, staples };
+}
+
+/** @returns {Record<string, any>} */
+export function trackerFoods() {
+    const catalog = trackerCatalog();
+    return Object.fromEntries([...catalog.staples, ...catalog.products, ...catalog.recipes].map((food) => [/** @type {any} */ (food).key, food]));
+}
+
+export function nutritionCatalog() {
+    const foods = Object.values(trackerFoods());
+    return {
+        urlTemplate: TRACKER_URL_TEMPLATE,
+        items: foods.map((food) => ({
+            key: food.key,
+            name: food.name,
+            type: food.kind,
+            serving: food.serving,
+            ...(food.brand && !food.name.includes(food.brand) ? { brand: food.brand } : {}),
+            ...((aliases) => (aliases.length ? { aliases } : {}))(/** @type {string[]} */ ([...new Set((food.aliases ?? []).filter((/** @type {string} */ alias) => alias && alias !== food.key && alias !== food.name && !food.name.toLowerCase().includes(String(alias).toLowerCase())))].slice(0, 4))),
+            calories: food.calories.value,
+            protein: food.protein.value,
+            carbs: food.carbs.value,
+            fat: food.total_fat.value,
+        })),
+    };
+}
+
 // START APP
 if (typeof document !== 'undefined') {
-    document.addEventListener('DOMContentLoaded', bootstrap);
+    document.addEventListener('DOMContentLoaded', () => {
+        bootstrap();
+    });
 }
