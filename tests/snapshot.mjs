@@ -1,5 +1,7 @@
-// Before/after UI snapshot harness (not run in CI).
+// Before/after UI snapshot harness (not run in CI). Playwright is not a
+// project dependency; install it only when you need a snapshot run:
 //
+//   npm install --no-save playwright
 //   npx playwright install webkit
 //   SNAP_DIR=/tmp/snap-before node tests/snapshot.mjs     # on main
 //   SNAP_DIR=/tmp/snap-after  node tests/snapshot.mjs     # on your branch
@@ -34,7 +36,13 @@ if (process.argv[2] === '--compare') {
     process.exit(diffs ? 1 : 0);
 }
 
-const { webkit } = await import('playwright');
+let webkit;
+try {
+    ({ webkit } = await import('playwright'));
+} catch {
+    console.error('playwright is not installed. Run: npm install --no-save playwright && npx playwright install webkit');
+    process.exit(1);
+}
 const out = process.env.SNAP_DIR || '/tmp/snap';
 mkdirSync(out, { recursive: true });
 const port = Number(process.env.SNAP_PORT || 3917);
@@ -217,7 +225,6 @@ for (const page of [
     'groceryList',
     'expirationCalculator',
     'waterIntake',
-    'tracker',
 ]) {
     p = await open(`/${page}.html`);
     await snap(p, `30-${page}`);
@@ -230,18 +237,14 @@ for (const page of [
         await tid(p, 'calculate-gallons').click();
         await snap(p, '31-waterIntake-result');
     }
-    if (page === 'tracker') {
-        await tid(p, 'food-select').selectOption({ index: 2 });
-        await tid(p, 'update-nutrition').click();
-        await snap(p, '31-tracker-table');
-        await tid(p, 'tab-custom').click();
-        await tid(p, 'custom-name').fill('Test food');
-        for (const input of await p.locator('#nutrient-fields input').all()) await input.fill('1');
-        await tid(p, 'build-custom-food').click();
-        await snap(p, '32-tracker-custom');
-    }
     await p.close();
 }
+
+p = await open('/main.html#nutrition');
+await snap(p, '30-tracker');
+await tid(p, 'food-search').fill('collagen');
+await snap(p, '31-tracker-table');
+await p.close();
 
 await browser.close();
 server.kill();
