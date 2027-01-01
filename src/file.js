@@ -1,10 +1,40 @@
+import { registerOffline } from './offline.js';
 import { registerAgentTools } from './webmcp.js';
+import {
+    TRACKER_NUTRIENTS,
+    TRACKER_URL_TEMPLATE,
+    customFoodRecord,
+    filterTrackerMenu,
+    cookingTimerRestore,
+    localIsoDate,
+    mergeTrackerSelections,
+    normalizeCookingTimers,
+    resolveTrackerFood,
+    resolveTrackerLoad,
+    serializeTrackerItems,
+    stepTrackerQuantity,
+    trackerItemsUrl,
+    trackerStorage,
+    trackerTotalsForItems,
+    trackerUnknownNotice,
+    writeTrackerDay,
+    writeTrackerItemsSearch,
+    writeTrackerSelection,
+} from './site-logic.js';
 
 // RECIPE SYSTEM
-// Single-file architecture optimized for readability and AI context
 
 // TYPES
-/** @typedef {'instruction' | 'timer' | 'cleanup' | 'info' | 'gate'} StepType */
+/** @typedef {'instruction' | 'timer' | 'cleanup' | 'info' | 'gate' | 'feedback'} StepType */
+/**
+ * @typedef {Object} PeriodicStir
+ * @property {number} index
+ * @property {number} count
+ * @property {'timer' | 'stir'} role
+ * @property {number} totalSeconds
+ * @property {string} label
+ */
+
 /** @typedef {'select' | 'shopping' | 'cooking' | 'nutrition' | 'add-ingredient' | 'prep' | 'plan'} Screen */
 
 /**
@@ -14,12 +44,25 @@ import { registerAgentTools } from './webmcp.js';
  */
 
 const NUTRIENT_KEYS = /** @type {const} */ (['calories', 'fat', 'saturatedFat', 'transFat', 'cholesterol', 'carbs', 'sodium', 'sugar', 'protein', 'fiber']);
-/** @typedef {Record<typeof NUTRIENT_KEYS[number], number>} NutritionTotals */
+const MICRO_KEYS = /** @type {const} */ ([
+    'vitaminC', 'vitaminD', 'vitaminE', 'vitaminK1', 'vitaminK2Mk4', 'vitaminK2Mk7',
+    'thiamin', 'riboflavin', 'niacin', 'vitaminB6', 'folate', 'vitaminB12', 'biotin', 'pantothenicAcid',
+    'calcium', 'iron', 'magnesium', 'potassium', 'zinc', 'phosphorus', 'manganese', 'copper', 'iodine', 'selenium',
+    'vitaminA', 'choline',
+    'totalOmega3', 'epa', 'dha', 'creatineMg',
+    'lycopene', 'astaxanthin', 'lutein', 'zeaxanthin',
+    'rhodiola', 'rosavins', 'ashwagandha', 'butyrate', 'akkermansia',
+    'caAkg', 'taurine', 'glycine', 'lysine', 'glucosamine', 'glutathione', 'theanine', 'hyaluronate',
+    'nicotinamideRiboside', 'broccoliSeedExtract', 'glucoraphanin', 'fisetin', 'luteolin', 'ubiquinol',
+    'lactobacillusAcidophilus', 'spermidine', 'boron', 'lithium',
+    'collagenCartilage', 'undenaturedTypeII',
+]);
+/** @typedef {Record<typeof NUTRIENT_KEYS[number], number> & Partial<Record<typeof MICRO_KEYS[number], number>>} NutritionTotals */
 
 /**
  * A nutrition label, keyed by unit name (e.g. 'cup', 'tsp'). Values are per
  * serving; servingSize is in the keyed unit.
- * @typedef {Record<string, { servings: number; servingSize: number } & NutritionTotals>} NutritionLabel
+ * @typedef {Record<string, { servings: number; servingSize: number } & Partial<NutritionTotals>>} NutritionLabel
  */
 
 /**
@@ -57,6 +100,7 @@ export function subscribeAndSavePercent(discount) {
  * @property {string} [store]
  * @property {string} [link]
  * @property {number} [price]
+ * @property {boolean} [subscribeAndSave] True when `price` is already the Subscribe & Save price.
  * @property {Discount} [discount]
  */
 
@@ -95,6 +139,29 @@ export function cheapestListing(product) {
 }
 
 /**
+ * Lowest price per package unit across every product and listing.
+ * A tie keeps the earlier product and listing, so Whole Foods stays preferred
+ * when Subscribe & Save is not actually cheaper.
+ * @param {Ingredient} ing
+ * @returns {{ product: Product, listing: Listing } | undefined}
+ */
+function preferredPurchase(ing) {
+    /** @type {{ product: Product, listing: Listing, unit: number } | undefined} */
+    let best;
+    for (const product of ing.products ?? []) {
+        for (const listing of product.listings ?? []) {
+            if (listing.price === undefined || product.size === undefined || !(product.size > 0)) continue;
+            const unit = listing.price / product.size;
+            if (!best || unit < best.unit) best = { product, listing, unit };
+        }
+    }
+    if (best) return { product: best.product, listing: best.listing };
+    const product = selectedProduct(ing);
+    const listing = product ? cheapestListing(product) : undefined;
+    return product && listing ? { product, listing } : undefined;
+}
+
+/**
  * Substance-specific unit conversions (e.g. volume → weight via density).
  * Keyed by the "from" unit name; value is the target unit and multiplication factor.
  * Used after physical CONVERSION_FACTORS fail, before declaring uncomputable.
@@ -118,12 +185,15 @@ export function cheapestListing(product) {
  * @property {NutritionLabel} [nutrition]
  * @property {Product[]} [products]
  * @property {string} [defaultBrand]
+ * @property {string} [defaultVariant]
  * @property {boolean} [isMeatProduct]
  * @property {boolean} [requiresDateLabel]
  * @property {IngredientConversions} [conversions]
  * @property {number} [shimmerAt] Pan temp at which this fat reaches its shimmer point. Refined/high-smoke-point
  *     oils (e.g. avocado) shimmer hotter; delicate ones (e.g. extra-virgin olive oil) shimmer
  *     cooler. Heat steps read this to time how long the oil needs in a hot pan.
+ * @property {boolean} [estimate] amount is an estimate to check during cooking
+ * @property {Step} [checkAfter] step that reveals whether this estimate was right
  * @property {(newName: string) => void} rename
  */
 
@@ -141,7 +211,18 @@ export function cheapestListing(product) {
  * @property {number[]} [startWhenIds]
  * @property {boolean} [prep]
  * @property {boolean} [prepOnly]
+ * @property {string[]} [tools] optional washable tools; otherwise inferred from text and equipment
  * @property {string} [linkRecipeId] info steps only: renders a clickable link to another recipe
+ * @property {boolean} [estimate] duration is an estimate to check during cooking
+ * @property {Step} [checkAfter] step that reveals whether this estimate was right
+ * @property {PeriodicStir} [periodicStir]
+ * @property {number} [oneIn] random step: included in about 1 of every N cook sessions
+ * @property {EstimateQuestion[]} [estimateQuestions] generated feedback questions
+ * @property {number} [feedbackIndex] order of this generated check within its recipe
+ * @property {string} [doneness] gate only: a key of donenessTemps. The question marks where the target goes.
+ * @property {string} [href] page linked from the step. Doneness gates point at meatTemp.html.
+ * @property {number} [temperature] NuWave pan heat steps: the temperature (°F) or heat level set
+ * @property {NuwaveWattage} [wattage] NuWave pan heat steps: the wattage set alongside the temperature
  * @property {(...steps: Step[]) => Step} waitFor
  * @property {(...steps: Step[]) => Step} startWhen
  */
@@ -159,7 +240,11 @@ export function cheapestListing(product) {
  * @property {number} [prepMinutes] advance prep/cook time (can be done ahead of eating)
  * @property {number} [perishableDays] days the prepped item keeps in the fridge
  * @property {number} [sortOrder] overrides alphabetical sort among recipes that both define it
- * @property {boolean} [hidden] excluded from the default recipe list; still reachable by search or "Show hidden"
+ * @property {boolean} [hidden] excluded from the default recipe list and search results unless "Show hidden" is on
+ * @property {boolean} [scalable] cooking, shopping, and prep multiply with servings; default false
+ * @property {number[]} [allowedScales] discrete cook scales; the stepper visits only these values
+ * @property {number} [defaultScale] servings selected on the first Select tap; defaults to 1
+ * @property {Record<number, Step[]>} [stepsByScale] exact steps for each allowed scale, including heat and timers
  */
 
 /**
@@ -283,6 +368,7 @@ const state = {
     recipes:           /** @type {Map<string, Recipe>} */ (new Map()),
     bundles:           /** @type {Map<string, RecipeBundle>} */ (new Map()),
     selectedRecipeIds: /** @type {string[]} */ ([]),
+    nutritionServings: /** @type {Record<string, number>} */ ({}),
     timers:            /** @type {Map<number, number>} */ (new Map()),
     ringingAlarms:     /** @type {Map<number, number>} */ (new Map()),
     gateRunCounts:     /** @type {Map<number, number>} */ (new Map()),
@@ -301,13 +387,32 @@ function setShowHidden(value) {
     storageSet(SHOW_HIDDEN_RECIPES_KEY, String(value));
 }
 
-const macroTargets = { calories: 2550, protein: 147, fat: 114, saturatedFat: 20, transFat: 0, carbs: 234, sodium: 2300, fiber: 38 };
-
+const APP_STATE_KEY = 'recipe-app-state';
 const nutritionExclusions = /** @type {Map<string, Set<Ingredient>>} */ (new Map());
-// Recipes explicitly deselected from nutrition totals. Absence = counted (selected by default).
-const nutritionRecipeExclusions = /** @type {Set<string>} */ (new Set());
-const nutritionExpanded   = /** @type {Set<string>} */ (new Set());
 let nutritionAddRecipeQuery = '';
+let nutritionAdvancedOpen = false;
+/** @type {Record<string, number>} */
+let trackerSelected = {};
+/** @type {string[]} */
+let trackerUnknown = [];
+let trackerLoaded = false;
+let trackerDay = localIsoDate();
+/** @type {Record<string, number> | null} */
+let trackerPendingUrl = null;
+/** @type {Set<number>} */
+const cookingDone = new Set();
+/** @type {Set<number>} */
+const cookingSkipped = new Set();
+/** @type {number[]} */
+let cookingUndo = [];
+/** @typedef {{ id: string, kind: 'ingredient' | 'timer', name: string, question: string, options: string[] }} EstimateQuestion */
+/** @typedef {{ answers: { id: string, answer: string, summary: string }[], date: string }} CookFeedback */
+/** @typedef {{ kind: 'start' } | { kind: 'end', previous?: import('./site-logic.js').CookingTimerRecord } | { kind: 'feedback', key: string, previous: CookFeedback | null }} CookUndoDetail */
+/** @type {(CookUndoDetail | null)[]} */
+let cookingUndoDetails = [];
+/** @type {Map<number, { status: 'running', endAt: number, startedAt?: number, gateRetry?: boolean } | { status: 'paused', remainingMs: number, startedAt?: number, gateRetry?: boolean } | { status: 'completed' }>} */
+const cookingTimers = new Map();
+let historyReady = false;
 /**
  * @param {string} recipeId
  * @returns {Set<Ingredient>}
@@ -342,12 +447,12 @@ export const u = {
     ounce:      { name: 'ounce', plural: 'ounces' },
     pound:      { name: 'pound', plural: 'pounds' },
     fluidOunce: { name: 'fl oz', plural: 'fl oz' },
-    unit:       { name: 'unit' },
-    handful:    { name: 'handful' },
-    spray:      { name: 'spray' },
-    bag:        { name: 'bag' },
+    unit:       { name: 'unit', plural: 'units' },
+    handful:    { name: 'handful', plural: 'handfuls' },
+    spray:      { name: 'spray', plural: 'sprays' },
+    bag:        { name: 'bag', plural: 'bags' },
     bunch:      { name: 'bunch', plural: 'bunches' },
-    can:        { name: 'can' },
+    can:        { name: 'can', plural: 'cans' },
     package:    { name: 'package', plural: 'packages' },
     gram:       { name: 'g', plural: 'g' },
     milliliter: { name: 'ml', plural: 'ml' },
@@ -418,14 +523,38 @@ export function convertWithDensity(
  * @returns {string}
  */
 function pluralize(word, count) {
-    return Math.abs(count) <= 1 ? word : `${word}s`;
+    if (Math.abs(count) <= 1 || !word) return word;
+    // Parenthetical modifiers stay after an already-counted noun:
+    // "Chicken Thighs (Boneless Skinless)" must not become "...Skinless)s".
+    if (/[)\]]$/.test(word.trim())) return word;
+    const parts = word.split(/(\s+)/);
+    for (let i = parts.length - 1; i >= 0; i--) {
+        if (!/[A-Za-z]/.test(parts[i])) continue;
+        parts[i] = pluralizeWord(parts[i]);
+        break;
+    }
+    return parts.join('');
+}
+
+/** @param {string} word @returns {string} */
+function pluralizeWord(word) {
+    if (/s$/i.test(word) && !/ss$/i.test(word)) return word;
+    if (/[^aeiou]y$/i.test(word)) return `${word.slice(0, -1)}${word.endsWith('Y') ? 'IES' : 'ies'}`;
+    if (/(?:s|x|z|ch|sh)$/i.test(word) || /[^aeiou]o$/i.test(word)) return `${word}es`;
+    return `${word}s`;
 }
 
 /**
  * @param {number} quantity
+ * @param {Unit} [unit]
  * @returns {string}
  */
-function formatQuantity(quantity) {
+function formatQuantity(quantity, unit) {
+    // Scale weights stay decimal. 28.33 g would otherwise render as 28⅓ g.
+    if (unit?.name === u.gram.name) {
+        const rounded = Math.round((quantity + Number.EPSILON) * 100) / 100;
+        return String(rounded);
+    }
     /** @type {Record<number, string>} */
     const fractions = {
         0.125: '⅛', 0.167: '⅙', 0.25: '¼', 0.333: '⅓', 0.5: '½', 0.667: '⅔', 0.75: '¾',
@@ -435,7 +564,10 @@ function formatQuantity(quantity) {
     const fraction = Object.entries(fractions).find(
         ([v]) => Math.abs(decimal - Number(v)) < 0.01
     )?.[1];
-    if (!fraction) return String(quantity);
+    if (!fraction) {
+        const rounded = Math.round((quantity + Number.EPSILON) * 100) / 100;
+        return String(rounded);
+    }
     return `${whole || ''}${fraction}`;
 }
 
@@ -447,11 +579,11 @@ export function formatIngredient(ingredient) {
     const { quantity, unit, name } = ingredient;
     if (!unit || !unit.name) return name;
     const amount = quantity ?? 0;
-    if (unit.name === 'unit') return `${formatQuantity(amount)} ${pluralize(name, amount)}`;
+    if (unit.name === 'unit') return `${formatQuantity(amount, unit)} ${pluralize(name, amount)}`;
     // Abbreviations with no explicit plural (tsp, tbsp) stay as written.
     // "2 tbsps" and "½ tsps" were display bugs, not recipe wording.
     const unitText = Math.abs(amount) <= 1 ? unit.name : (unit.plural || unit.name);
-    return `${formatQuantity(amount)} ${unitText} ${name}`;
+    return `${formatQuantity(amount, unit)} ${unitText} ${name}`;
 }
 
 /**
@@ -464,7 +596,7 @@ export function formatIngredient(ingredient) {
 function formatQuantityUnit(quantity, unit) {
     if (!unit || !unit.name) return formatQuantity(quantity);
     const unitText = Math.abs(quantity) <= 1 ? unit.name : (unit.plural || unit.name);
-    return `${formatQuantity(quantity)} ${unitText}`;
+    return `${formatQuantity(quantity, unit)} ${unitText}`;
 }
 
 // STEP FACTORIES
@@ -553,6 +685,7 @@ export const Timer = {
     /**
      * Asks `question` immediately. "No" cooks for `retryAmount retryUnit` (with an alarm at
      * the end) and re-asks; "Yes" completes the step. Loops until answered "Yes".
+     * Pass `doneness` to fill the temp mark from donenessTemps and link meatTemp.html.
      * @param {string} question
      * @param {number} retryAmount
      * @param {'s' | 'm' | 'h'} retryUnit
@@ -560,9 +693,38 @@ export const Timer = {
      * @returns {Step}
      */
     gate: (question, retryAmount, retryUnit, opts = {}) => {
-        return createStep({ type: 'gate', text: question, durationSeconds: toSeconds(retryAmount, retryUnit), ...opts });
+        const text = opts.doneness ? donenessText(question, opts.doneness) : question;
+        return createStep({
+            type: 'gate',
+            durationSeconds: toSeconds(retryAmount, retryUnit),
+            ...opts,
+            text,
+            ...(opts.doneness ? { href: MEAT_TEMP_HREF } : {}),
+        });
     },
 };
+
+/** Internal temperatures a doneness gate can cite. Keep these in step with meatTemp.html. */
+export const donenessTemps = {
+    chicken: '165°F',
+    chickenThighs: '175°F',
+    porkShoulder: '195–205°F',
+};
+
+const MEAT_TEMP_HREF = 'meatTemp.html';
+const TEMP_MARK = '{temp}';
+
+/**
+ * @param {string} question
+ * @param {string} key
+ * @returns {string}
+ */
+function donenessText(question, key) {
+    const temp = /** @type {Record<string, string | undefined>} */ (donenessTemps)[key];
+    if (temp === undefined) throw new Error(`Unknown doneness target: ${key}`);
+    if (!question.includes(TEMP_MARK)) throw new Error(`Doneness gate is missing ${TEMP_MARK}: ${question}`);
+    return question.split(TEMP_MARK).join(temp);
+}
 
 /**
  * @param {string} equipmentName
@@ -571,9 +733,48 @@ export const Timer = {
 export function cleanup(equipmentName) {
     return createStep({
         type: 'cleanup',
-        text: `Clean and put away ${equipmentName}`,
+        text: `${equipmentName === 'handheld electric mixer' ? 'Rinse' : 'Clean'} and put away ${equipmentName}`,
         equipment: [equipmentName],
     });
+}
+
+/**
+ * Mark a step as random: each cook session includes it with probability 1/oneIn.
+ * The roll happens once per cook session and is saved with it; Restart rolls again.
+ * @template {Step} T
+ * @param {T} step
+ * @param {number} oneIn
+ * @returns {T}
+ */
+export function randomStep(step, oneIn) {
+    if (!Number.isInteger(oneIn) || oneIn < 1) throw new Error('oneIn must be a positive integer');
+    step.oneIn = oneIn;
+    return step;
+}
+
+/** Source of randomness for random steps; tests can replace it. */
+let cookRandom = () => Math.random();
+
+/** @param {(() => number) | null} [fn] */
+export function setCookRandom(fn) {
+    cookRandom = fn ?? (() => Math.random());
+}
+
+/** Included random-step ids for the current cook session, keyed by step id. */
+let randomStepRolls = /** @type {Record<string, boolean>} */ ({});
+
+/**
+ * @param {Step} step
+ * @returns {boolean}
+ */
+function randomStepIncluded(step) {
+    if (!step.oneIn || step.oneIn <= 1) return true;
+    const key = String(step.id);
+    if (!(key in randomStepRolls)) {
+        randomStepRolls[key] = cookRandom() < 1 / step.oneIn;
+        saveAppState();
+    }
+    return randomStepRolls[key];
 }
 
 /**
@@ -585,20 +786,81 @@ export function info(text, opts = {}) {
     return createStep({ type: 'info', text, ...opts });
 }
 
+/** Local calendar date, e.g. "Sat, Nov 28, 2026". @param {Date} [now] @returns {string} */
+export function formatTodayDate(now = new Date()) {
+    return now.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+/**
+ * Local calendar day shifted by months, then days. A short month clamps to its last day
+ * so Jan 31 plus one month stays in February.
+ * @param {Date} now
+ * @param {number} days
+ * @param {number} months
+ * @returns {Date}
+ */
+function calendarDate(now, days, months) {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (months) {
+        const day = date.getDate();
+        date.setDate(1);
+        date.setMonth(date.getMonth() + months);
+        const last = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+        date.setDate(Math.min(day, last));
+    }
+    if (days) date.setDate(date.getDate() + days);
+    return date;
+}
+
+/**
+ * Sharpie line for a batch. `days` is fridge life (the recipe's perishableDays).
+ * `freezerMonths` adds the freezer date. Read from the viewer's local calendar.
+ * @param {number} days
+ * @param {{ freezerMonths?: number, now?: Date }} [opts]
+ * @returns {string}
+ */
+export function formatUseByLabel(days, opts = {}) {
+    const now = opts.now ?? new Date();
+    const made = formatTodayDate(now);
+    const fridge = formatTodayDate(calendarDate(now, days, 0));
+    if (!opts.freezerMonths) return `Label: made ${made}, use by ${fridge}`;
+    const frozen = formatTodayDate(calendarDate(now, 0, opts.freezerMonths));
+    return `Label: made ${made}, use by ${fridge} in the fridge or ${frozen} in the freezer`;
+}
+
+/**
+ * Step text read when the step is shown, not when the recipe is defined.
+ * @param {() => string} read
+ * @returns {Step}
+ */
+function labelStep(read) {
+    const step = instruction('');
+    Object.defineProperty(step, 'text', { enumerable: true, get: read });
+    return step;
+}
+
 /**
  * @param {Ingredient[]} ingredients
  * @param {Record<string, string>} [customTexts]
  * @returns {Step[]}
  */
-export function generateCleanupLabels(
-    ingredients,
-    customTexts
-) {
-    return ingredients
-        .filter(ing => ing.requiresDateLabel)
-        .map(ing => instruction(
-            customTexts?.[ing.name] ?? `Write today's date on the ${ing.name} bottle with a Sharpie`
-        ));
+export function generateCleanupLabels(ingredients, customTexts) {
+    return ingredients.filter(ing => ing.requiresDateLabel).map(ing => {
+        const text = customTexts?.[ing.name];
+        if (text !== undefined) return instruction(text);
+        // Read at view time, in the viewer's local time zone.
+        return labelStep(() => `Write today's date: ${formatTodayDate()} on the ${ing.name} bottle with a Sharpie`);
+    });
+}
+
+/**
+ * Sharpie use-by label for a recipe with perishableDays. Place it after portioning.
+ * @param {number} days
+ * @param {{ freezerMonths?: number }} [opts]
+ * @returns {Step}
+ */
+export function useByLabel(days, opts = {}) {
+    return labelStep(() => formatUseByLabel(days, opts));
 }
 
 // EQUIPMENT
@@ -691,10 +953,6 @@ class Equipment {
             equipment: [this.name],
         });
     }
-
-    // Adds oil to this vessel.  Mirror of add() - keeps the oil in `contents` so later
-    // steps can reference it,but gives oils a dedicated verb on Equipment: e.g.
-    // `pan.addOil(oil)`` then `pan.heatUp()` reads the pan's temp to time the wait..
 
     /**
      * @param {Ingredient} oil
@@ -825,14 +1083,11 @@ class Equipment {
     spray(ingredient, opts = {}) {
         const sprayStep = createStep({
             type: 'instruction',
-            text: `Spray ${ingredient.name} on ${this.name}`,
+            text: `Spray ${formatIngredient(ingredient)} on ${this.name}`,
             equipment: [this.name],
             ingredients: [ingredient],
         });
         if (!opts.heatUp) return [sprayStep];
-        // Two independent top-level steps (spray, then heat-up timer) rather than a
-        // container: keeps the heat-up timer on screen after it completes and avoids
-        // duplicating the "spray" text in a container header + child.
         return [sprayStep, this.heatUp(ingredient)];
     }
 
@@ -896,6 +1151,34 @@ class Equipment {
         });
     }
 
+    /**
+     * Stir this vessel with a rubber spatula.
+     * @param {Partial<Step> & { utensil?: Equipment }} [opts]
+     * @returns {Step}
+     */
+    stirWithSpatula({ utensil, ...opts } = {}) {
+        const tool = utensil ?? e.rubberSpatula();
+        const using = /^(tongs|chopsticks)$/.test(tool.name) ? tool.name : `${/^[aeiou]/i.test(tool.name) ? 'an' : 'a'} ${tool.name}`;
+        return instruction(`Stir the ${this.name} with ${using}`, {
+            ...opts,
+            equipment: [...new Set([...this.getAllEquipment(), tool.name, ...(opts.equipment ?? [])])],
+        });
+    }
+
+    /**
+     * Cook while starting evenly spaced stir timers together.
+     * @param {string} label
+     * @param {number} durationSeconds
+     * @param {number} stirs
+     * @param {number} [temperature]
+     * @param {Equipment[]} [extraEquipment]
+     * @param {Equipment} [utensil]
+     * @returns {Step[]}
+     */
+    cookWithPeriodicStirs(label, durationSeconds, stirs, temperature, extraEquipment = [], utensil) {
+        return periodicStirSteps(this, this.cook(label, durationSeconds, temperature, extraEquipment), durationSeconds, stirs, utensil);
+    }
+
     /** @returns {Step} */
     stir() { return instruction(`Stir ${this.name}`, { equipment: [this.name] }); }
 
@@ -942,28 +1225,150 @@ class Equipment {
     }
 }
 
-// The one stovetop pan. Every recipe pan is this NuWave induction pan.
-// A label overrides the displayed name (granola's 8×8, the panko pan, the test pan)
-// without changing preheat timings. Instances stay separate so contents and the
-// preheat target do not leak between recipes.
+/**
+ * Wattage level of the NuWave induction pan. It has three levels: 700, 900, and 1500 watts.
+ * @typedef {700 | 900 | 1500} NuwaveWattage
+ */
+
+/** The wattage levels the NuWave pan supports. */
+export const NUWAVE_WATTAGES = /** @type {readonly NuwaveWattage[]} */ ([700, 900, 1500]);
+
+/** Wattage used when a NuWave pan heat step leaves the wattage out. Nicholas's usual setting. */
+export const DEFAULT_NUWAVE_WATTAGE = /** @type {NuwaveWattage} */ (700);
+
+/**
+ * @param {NuwaveWattage | undefined} wattage
+ * @param {string} method
+ * @returns {NuwaveWattage}
+ */
+function resolveNuwaveWattage(wattage, method) {
+    if (wattage === undefined) return DEFAULT_NUWAVE_WATTAGE;
+    if (!NUWAVE_WATTAGES.includes(wattage)) {
+        throw new Error('NuWave pan ' + method + '(): wattage must be 700, 900, or 1500, got ' + String(wattage));
+    }
+    return wattage;
+}
+
+/**
+ * Records the heat setting on a NuWave pan step so the temperature and wattage stay together.
+ * @param {Step} step
+ * @param {number | undefined} temperature
+ * @param {NuwaveWattage} wattage
+ * @returns {Step}
+ */
+function tagNuwaveHeat(step, temperature, wattage) {
+    if (temperature !== undefined) step.temperature = temperature;
+    step.wattage = wattage;
+    return step;
+}
+
+// Shared NuWave pan; a label changes the name, not preheat timing.
 class Pan extends Equipment {
     /** @param {string} [label] */
     constructor(label) { super('Nuwave pan', label); }
 
     /**
+     * Wattage set by the last preheat/setTemp/cook call. Undefined until one runs.
+     * @type {NuwaveWattage | undefined}
+     */
+    _wattage;
+
+    /** @returns {NuwaveWattage | undefined} */
+    get wattage() { return this._wattage; }
+
+    /**
+     * Every heat setting records a temperature and a wattage. Omitting the wattage uses
+     * DEFAULT_NUWAVE_WATTAGE (700); scripts/validate-recipes.js requires recipes to pass it explicitly.
      * @param {number} temperature
+     * @param {NuwaveWattage} [wattage]
      * @returns {Step}
      */
-    preheat(temperature) {
+    preheat(temperature, wattage) {
+        const w = resolveNuwaveWattage(wattage, 'preheat');
         this._targetTemp = temperature;
-        return timerStep(`Preheat ${this.name} to ${temperature}°`, time.minutes(2), { equipment: [this.name] });
+        this._wattage = w;
+        return tagNuwaveHeat(
+            timerStep('Preheat ' + this.name + ' to ' + temperature + '° (' + w + 'W)', time.minutes(2), { equipment: [this.name] }),
+            temperature,
+            w,
+        );
+    }
+
+    /**
+     * @param {number} temperature
+     * @param {NuwaveWattage} [wattage]
+     * @returns {Step}
+     */
+    setTemp(temperature, wattage) {
+        const w = resolveNuwaveWattage(wattage, 'setTemp');
+        this._targetTemp = temperature;
+        this._wattage = w;
+        return tagNuwaveHeat(
+            createStep({
+                type: 'instruction',
+                text: 'Set ' + this.name + ' to ' + temperature + '° (' + w + 'W)',
+                equipment: [this.name],
+            }),
+            temperature,
+            w,
+        );
+    }
+
+    /**
+     * @param {string} label
+     * @param {number} durationSeconds
+     * @param {number} [temperature]
+     * @param {NuwaveWattage | Equipment[]} [wattage] 700, 900, or 1500 (the Equipment[] form is the
+     *   base class's extraEquipment, kept so Pan stays assignable to Equipment; wattage then defaults to 700)
+     * @param {Equipment[]} [extraEquipment]
+     * @returns {Step}
+     */
+    cook(label, durationSeconds, temperature, wattage, extraEquipment = []) {
+        if (Array.isArray(wattage)) {
+            extraEquipment = wattage;
+            wattage = undefined;
+        }
+        const w = resolveNuwaveWattage(wattage, 'cook');
+        this._wattage = w;
+        const step = super.cook(label, durationSeconds, temperature, extraEquipment);
+        if (temperature !== undefined) step.text = label + ' (' + temperature + '°, ' + w + 'W)';
+        return tagNuwaveHeat(step, temperature, w);
+    }
+
+    /**
+     * @param {string} label
+     * @param {number} durationSeconds
+     * @param {number} stirs
+     * @param {number} [temperature]
+     * @param {NuwaveWattage | Equipment[]} [wattage]
+     * @param {Equipment[] | Equipment} [extraEquipmentOrUtensil] extra equipment, or the stirring utensil
+     * @param {Equipment} [utensil]
+     * @returns {Step[]}
+     */
+    cookWithPeriodicStirs(label, durationSeconds, stirs, temperature, wattage, extraEquipmentOrUtensil = [], utensil) {
+        const extraEquipment = Array.isArray(extraEquipmentOrUtensil) ? extraEquipmentOrUtensil : [];
+        const tool = Array.isArray(extraEquipmentOrUtensil) ? utensil : extraEquipmentOrUtensil;
+        return periodicStirSteps(this, this.cook(label, durationSeconds, /** @type {number} */ (temperature), wattage, extraEquipment), durationSeconds, stirs, tool);
+    }
+
+    /**
+     * Shows the wattage the pan was last set to next to the pan temperature.
+     * @param {Ingredient} [oil]
+     * @param {number} [overrideSeconds]
+     * @returns {Step}
+     */
+    heatUp(oil, overrideSeconds) {
+        const step = super.heatUp(oil, overrideSeconds);
+        const w = this._wattage ?? DEFAULT_NUWAVE_WATTAGE;
+        const suffix = String(this.targetTemp ?? 325) + '° pan)';
+        if (step.text.endsWith(suffix)) step.text = step.text.slice(0, -1) + ', ' + w + 'W)';
+        return tagNuwaveHeat(step, this.targetTemp ?? 325, w);
     }
 }
 
 // Calibration: 575°F with 21 oz of water takes 7 minutes.
 // minutes = 7 * (ounces / 21) * ((575 - 70) / (tempF - 70))
-// Linear in ounces, inverse in degrees above room temperature (70°F), nearest second.
-// 575°F and 21 oz is measured (7 min). Every other time is labeled Estimated.
+// 575°F / 21 oz is measured; other boil times are estimated.
 const BOIL_ROOM_F = 70;
 const BOIL_POINT_F = 212;
 const BOIL_MEASURED = [{ tempF: 575, ounces: 21, seconds: time.minutes(7) }];
@@ -1026,8 +1431,61 @@ export const e = {
     platter:      /** @param {string} [label] */ (label) => new Equipment('platter',       label),
     kettle:       /** @param {string} [label] */ (label) => new Equipment('tea kettle',    label),
     glass:        /** @param {string} [label] */ (label) => new Equipment('glass',         label),
+    rubberSpatula: /** @param {string} [label] */ (label) => new Equipment('rubber spatula', label),
+    handheldMixer: /** @param {string} [label] */ (label) => new Equipment('handheld electric mixer', label),
+    tongs:        /** @param {string} [label] */ (label) => new Equipment('tongs',         label),
     siliconeBag:  /** @param {string} [label] */ (label) => new Equipment('silicone bag',  label),
 };
+
+/**
+ * @param {Equipment} vessel
+ * @param {Step} base
+ * @param {number} durationSeconds
+ * @param {number} stirs
+ * @param {Equipment} [utensil]
+ * @returns {Step[]}
+ */
+function periodicStirSteps(vessel, base, durationSeconds, stirs, utensil) {
+    if (!Number.isInteger(stirs) || stirs < 1) throw new Error('Number of stirs must be a positive integer');
+    if (!(durationSeconds > 0)) throw new Error('Cooking time must be positive');
+    /** @type {Step[]} */
+    const result = [];
+    let previous = 0;
+    const label = base.text;
+    for (let index = 1; index <= stirs; index++) {
+        const seconds = Math.max(previous + 1, Math.round(durationSeconds * index / stirs));
+        previous = seconds;
+        const timer = index === 1 ? base : timerStep('', seconds);
+        if (index !== 1) {
+            Object.assign(timer, { equipment: [...(base.equipment ?? [])], ingredients: [...(base.ingredients ?? [])] });
+            if (base.temperature !== undefined) timer.temperature = base.temperature;
+            if (base.wattage !== undefined) timer.wattage = base.wattage;
+        }
+        timer.durationSeconds = seconds;
+        timer.text = `${label} (stir ${index}/${stirs})`;
+        timer.periodicStir = { index, count: stirs, role: 'timer', totalSeconds: durationSeconds, label };
+        const stir = vessel.stirWithSpatula({ ingredients: [...(base.ingredients ?? [])], ...(utensil ? { utensil } : {}) });
+        stir.periodicStir = { index, count: stirs, role: 'stir', totalSeconds: durationSeconds, label };
+        stir.waitFor(timer);
+        result.push(timer, stir);
+    }
+    return result;
+}
+
+/**
+ * @param {Step} step
+ * @param {Step[]} steps
+ * @returns {Step[]}
+ */
+function periodicStirGroup(step, steps) {
+    if (!step.periodicStir) return [];
+    const position = steps.indexOf(step);
+    if (position < 0) return [];
+    let begin = position;
+    while (begin > 0 && steps[begin - 1].periodicStir &&
+        !(steps[begin].periodicStir?.index === 1 && steps[begin].periodicStir?.role === 'timer')) begin--;
+    return steps.slice(begin, begin + step.periodicStir.count * 2);
+}
 
 // RECIPE REGISTRATION
 /**
@@ -1080,6 +1538,55 @@ function findLastStepIndexForIngredient(steps, targetIng) {
 }
 
 /**
+ * Insert one check after each step referenced by estimated ingredients or timers.
+ * @param {Step[]} steps
+ * @param {string} recipeId
+ */
+function insertEstimateChecks(steps, recipeId) {
+    /** @type {Map<Step, { target: Step, questions: EstimateQuestion[] }>} */
+    const checks = new Map();
+    for (let index = 0; index < steps.length; index++) {
+        const top = steps[index];
+        if (top.type === 'feedback') continue;
+        for (const step of walkSteps([top])) {
+            for (const ing of step.ingredients ?? []) {
+                if (!ing.estimate || !ing.checkAfter) continue;
+                const target = steps.find((candidate) => [...walkSteps([candidate])].includes(/** @type {Step} */ (ing.checkAfter)));
+                if (!target) throw new Error(`Estimate check step not found in recipe ${recipeId}`);
+                const item = checks.get(target) ?? { target, questions: [] };
+                const id = `ingredient:${ing.name}`;
+                if (!item.questions.some((q) => q.id === id)) {
+                    item.questions.push({ id, kind: 'ingredient', name: ing.name,
+                        question: `Check: leftover ${ing.name.toLowerCase()}?`, options: ['None', 'A little', 'A lot'] });
+                }
+                checks.set(target, item);
+            }
+            if (step.estimate && step.checkAfter) {
+                const target = steps.find((candidate) => [...walkSteps([candidate])].includes(/** @type {Step} */ (step.checkAfter)));
+                if (!target) throw new Error(`Estimate check step not found in recipe ${recipeId}`);
+                const item = checks.get(target) ?? { target, questions: [] };
+                const food = step.text.replace(/^(Cook|Bake|Simmer|Boil|Roast|Steam|Heat|Fry)\s+/i, '');
+                const name = food.charAt(0).toUpperCase() + food.slice(1);
+                item.questions.push({ id: `timer:${item.questions.filter((q) => q.kind === 'timer').length}`,
+                    kind: 'timer', name, question: `${name} done?`, options: ['Undercooked', 'Just right', 'Mushy'] });
+                checks.set(target, item);
+            }
+        }
+    }
+    let feedbackIndex = 0;
+    for (const target of steps.filter((step) => checks.has(step))) {
+        const item = /** @type {{ target: Step, questions: EstimateQuestion[] }} */ (checks.get(target));
+        const existing = steps.find((step) => step.type === 'feedback' && step.waitForIds?.includes(target.id));
+        if (!existing) {
+            const check = createStep({ type: 'feedback', text: 'Check estimates', recipeId,
+                estimateQuestions: item.questions, feedbackIndex: feedbackIndex }).waitFor(target);
+            steps.splice(steps.indexOf(target) + 1, 0, check);
+        }
+        feedbackIndex++;
+    }
+}
+
+/**
  * @param {string} id
  * @param {string} name
  * @param {Step[]} steps
@@ -1094,7 +1601,10 @@ export function createRecipe(
     group,
     estimatedMinutes
 ) {
-    steps.forEach(s => { s.recipeId = id; });
+    steps.forEach(s => {
+        s.recipeId = id;
+        if (s.children?.length) s.children.forEach((child) => { child.recipeId = id; });
+    });
     const ingredientsToLabel = collectIngredientsWithLabel(steps);
     /** @type {{ index: number; step: Step }[]} */
     const stepsToInsert = [];
@@ -1107,7 +1617,95 @@ export function createRecipe(
     }
     stepsToInsert.sort((a, b) => b.index - a.index);
     for (const { index, step } of stepsToInsert) steps.splice(index + 1, 0, step);
+    insertEstimateChecks(steps, id);
     return { id, name, steps, group, estimatedMinutes };
+}
+
+/**
+ * Copy a recipe and multiply every finite ingredient quantity by `factor`.
+ * Amounts written with formatIngredient stay in the step text, plurals included
+ * (1 cup becomes 2 cups, 1 Egg becomes 2 Eggs). Any other quantity is copied
+ * unchanged, and the original recipe is left as it was.
+ * @param {Recipe} recipe
+ * @param {number} factor
+ * @param {{ id?: string, name?: string }} [overrides]
+ * @returns {Recipe}
+ */
+export function scale(recipe, factor, overrides = {}) {
+    const id = overrides.id ?? recipe.id;
+    const name = overrides.name ?? recipe.name;
+    /** @type {Map<Ingredient, Ingredient>} */
+    const copies = new Map();
+    /**
+     * @param {Ingredient} ing
+     * @returns {Ingredient}
+     */
+    function copyIng(ing) {
+        const hit = copies.get(ing);
+        if (hit) return hit;
+        const quantity = typeof ing.quantity === 'number' && Number.isFinite(ing.quantity) ? ing.quantity * factor : ing.quantity;
+        const copy = /** @type {Ingredient} */ ({ ...ing, quantity });
+        copy.rename = (newName) => { copy.name = newName; };
+        copies.set(ing, copy);
+        const parts = /** @type {{ _constituents?: Ingredient[] }} */ (ing)._constituents;
+        if (Array.isArray(parts)) /** @type {{ _constituents?: Ingredient[] }} */ (copy)._constituents = parts.map(copyIng);
+        return copy;
+    }
+    for (const step of walkSteps(recipe.steps)) for (const ing of step.ingredients ?? []) copyIng(ing);
+    const pairs = [...copies].flatMap(([from, to]) => {
+        const before = formatIngredient(from);
+        const after = formatIngredient(to);
+        return before && before !== after ? [{ before, after }] : [];
+    }).sort((a, b) => b.before.length - a.before.length);
+    const pattern = pairs.length === 0 ? null : new RegExp(pairs.map((pair) => pair.before.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
+    /**
+     * @param {string} text
+     * @returns {string}
+     */
+    function rewrite(text) {
+        if (!pattern) return text;
+        return text.replace(pattern, (match) => pairs.find((pair) => pair.before === match)?.after ?? match);
+    }
+    /** @type {Map<number, number>} */
+    const ids = new Map();
+    /** @type {Map<Step, { waitForIds?: number[], startWhenIds?: number[] }>} */
+    const links = new Map();
+    /**
+     * @param {Step} step
+     * @returns {Step}
+     */
+    function copyStep(step) {
+        const text = Object.getOwnPropertyDescriptor(step, 'text');
+        /** @type {Partial<Step> & { type: StepType, text: string }} */
+        const input = {
+            type: step.type,
+            text: text?.get ? '' : rewrite(step.text),
+            equipment: [...(step.equipment ?? [])],
+            ingredients: (step.ingredients ?? []).map(copyIng),
+            children: (step.children ?? []).map(copyStep),
+            recipeId: id,
+        };
+        if (step.durationSeconds !== undefined) input.durationSeconds = step.durationSeconds;
+        if (step.periodicStir) input.periodicStir = { ...step.periodicStir };
+        if (step.oneIn !== undefined) input.oneIn = step.oneIn;
+        if (step.prep) input.prep = true;
+        if (step.prepOnly) input.prepOnly = true;
+        if (step.linkRecipeId) input.linkRecipeId = step.linkRecipeId;
+        const created = createStep(input);
+        if (text?.get) Object.defineProperty(created, 'text', text);
+        ids.set(step.id, created.id);
+        links.set(created, { waitForIds: step.waitForIds, startWhenIds: step.startWhenIds });
+        return created;
+    }
+    const steps = recipe.steps.map(copyStep);
+    for (const step of walkSteps(steps)) {
+        const link = links.get(step);
+        /** @param {number} oldId @returns {number} */
+        const mapId = (oldId) => ids.get(oldId) ?? oldId;
+        if (link?.waitForIds?.length) step.waitForIds = link.waitForIds.map(mapId);
+        if (link?.startWhenIds?.length) step.startWhenIds = link.startWhenIds.map(mapId);
+    }
+    return { ...recipe, ...overrides, id, name, steps };
 }
 
 /** @param {Recipe} recipe */
@@ -1115,13 +1713,53 @@ export function registerRecipe(recipe) {
     state.recipes.set(recipe.id, recipe);
 }
 
+/** @param {string} id @returns {Recipe | undefined} */
+export function recipeById(id) {
+    return state.recipes.get(resolveRecipeRef(id).id);
+}
+
 /**
  * @param {Recipe} recipe
- * @param {{ planMinutes?: number; portable?: boolean; prepMinutes?: number; perishableDays?: number; sortOrder?: number; hidden?: boolean }} opts
+ * @param {{ planMinutes?: number; portable?: boolean; prepMinutes?: number; perishableDays?: number; sortOrder?: number; hidden?: boolean; scalable?: boolean; allowedScales?: number[]; defaultScale?: number; stepsByScale?: Record<number, Step[]> }} opts
  * @returns {Recipe}
  */
 function withPlan(recipe, opts) {
     return Object.assign(recipe, opts);
+}
+
+/** Old ids that still resolve, with the serving count they used to mean. */
+const RECIPE_ID_ALIASES = /** @type {Record<string, { id: string, servings: number }>} */ ({
+    'blueprint-smoothie-nuwave': { id: 'blueprint-smoothie', servings: 2 },
+    'ing-black-lentils-induction-195g': { id: 'ing-black-lentils-induction', servings: 3 },
+});
+
+/**
+ * @param {string} recipeId
+ * @returns {{ id: string, servings: number }}
+ */
+function resolveRecipeRef(recipeId) {
+    return RECIPE_ID_ALIASES[recipeId] ?? { id: recipeId, servings: 1 };
+}
+
+/**
+ * @param {unknown[]} ids
+ * @returns {string[]}
+ */
+function expandSelectedIds(ids) {
+    /** @type {string[]} */
+    const out = [];
+    for (const raw of ids) {
+        if (typeof raw !== 'string') continue;
+        const ref = resolveRecipeRef(raw);
+        if (!state.recipes.has(ref.id)) continue;
+        const recipe = state.recipes.get(ref.id);
+        const copies = recipe?.scalable ? ref.servings : 1;
+        for (let n = 0; n < copies; n++) {
+            if (!recipe?.scalable && out.includes(ref.id)) break;
+            out.push(ref.id);
+        }
+    }
+    return out;
 }
 
 /**
@@ -1172,14 +1810,155 @@ function countBy(ids) {
  * @returns {number}
  */
 export function getServings(recipeId) {
-    return state.selectedRecipeIds.filter(id => id === recipeId).length;
+    const id = resolveRecipeRef(recipeId).id;
+    return state.selectedRecipeIds.filter(selected => selected === id).length;
 }
 
 /**
+ * Servings used for cooking, shopping, and prep. Non-scalable recipes stay at 1×.
+ * @param {string} recipeId
+ * @returns {number}
+ */
+export function getCookServings(recipeId) {
+    const id = resolveRecipeRef(recipeId).id;
+    const count = getServings(id);
+    if (!count) return 0;
+    return state.recipes.get(id)?.scalable ? count : 1;
+}
+
+/**
+ * @param {Recipe} recipe
+ * @param {number} count
+ * @returns {boolean}
+ */
+function isLowestScale(recipe, count) {
+    const lowest = recipeAllowedScales(recipe)[0] ?? 1;
+    return count > 0 && count <= lowest;
+}
+
+/**
+ * @param {Recipe | undefined} recipe
+ * @returns {number[]}
+ */
+function recipeAllowedScales(recipe) {
+    if (recipe?.allowedScales?.length) return [...recipe.allowedScales].sort((a, b) => a - b);
+    return [];
+}
+
+/**
+ * @param {Recipe | undefined} recipe
+ * @returns {number}
+ */
+function recipeDefaultScale(recipe) {
+    const allowed = recipeAllowedScales(recipe);
+    const fallback = recipe?.defaultScale ?? 1;
+    if (allowed.length && !allowed.includes(fallback)) return allowed[allowed.length - 1];
+    return fallback;
+}
+
+/**
+ * @param {Recipe | undefined} recipe
+ * @param {number} current
+ * @param {number} direction
+ * @returns {number}
+ */
+function steppedScale(recipe, current, direction) {
+    const allowed = recipeAllowedScales(recipe);
+    if (!allowed.length) return Math.max(1, current + direction);
+    if (direction > 0) return allowed.find((scale) => scale > current) ?? current;
+    return [...allowed].reverse().find((scale) => scale < current) ?? current;
+}
+
+/**
+ * Steps for the current cook scale. Explicit per-scale recipes already contain
+ * the right weights, heat, and timers, so callers must not multiply them again.
+ * @param {Recipe} recipe
+ * @param {number} [servings]
+ * @returns {Step[]}
+ */
+function cookSteps(recipe, servings = getCookServings(recipe.id) || recipeDefaultScale(recipe)) {
+    return recipe.stepsByScale?.[servings] ?? recipe.steps;
+}
+
+/**
+ * @param {Recipe} recipe
+ * @returns {boolean}
+ */
+function recipeHasExplicitScales(recipe) {
+    return !!recipe.stepsByScale;
+}
+
+/**
+ * @param {Recipe} recipe
+ * @returns {string}
+ */
+function scaleBadgeLabel(recipe) {
+    const fallback = recipeDefaultScale(recipe);
+    return fallback > 1 ? `${fallback}× · Scalable` : 'Scalable';
+}
+
+/**
+ * @param {HTMLButtonElement} button
+ * @param {boolean} disabled
+ */
+function setStepperDisabled(button, disabled) {
+    button.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+    button.classList.toggle('is-disabled', disabled);
+}
+
+/**
+ * @param {string} recipeId
+ * @param {number} scale
+ */
+function setCookScale(recipeId, scale) {
+    const id = resolveRecipeRef(recipeId).id;
+    const recipe = state.recipes.get(id);
+    if (!recipe) return;
+    const next = Math.max(0, Math.round(scale));
+    state.selectedRecipeIds = state.selectedRecipeIds.filter((selected) => selected !== id);
+    for (let n = 0; n < next; n++) state.selectedRecipeIds.push(id);
+    if (!next) delete state.nutritionServings[id];
+    else if (recipe.allowedScales?.length) state.nutritionServings[id] = next;
+    saveAppState();
+}
+
+/**
+ * Servings used on the Nutrition screen. Independent of cooking, in whole servings.
+ * @param {string} recipeId
+ * @returns {number}
+ */
+export function getNutritionServings(recipeId) {
+    const id = resolveRecipeRef(recipeId).id;
+    const stored = state.nutritionServings[id];
+    if (Number.isFinite(stored) && stored > 0) {
+        const rounded = Math.max(1, Math.round(stored));
+        const allowed = recipeAllowedScales(state.recipes.get(id));
+        if (allowed.length) return allowed.includes(rounded) ? rounded : recipeDefaultScale(state.recipes.get(id));
+        return rounded;
+    }
+    return getCookServings(id);
+}
+
+/**
+ * @param {string} recipeId
+ * @param {number} value
+ */
+function setNutritionServings(recipeId, value) {
+    const id = resolveRecipeRef(recipeId).id;
+    if (!getServings(id)) return;
+    const rounded = Math.max(1, Math.round(value));
+    const allowed = recipeAllowedScales(state.recipes.get(id));
+    state.nutritionServings[id] = allowed.length
+        ? (allowed.includes(rounded) ? rounded : steppedScale(state.recipes.get(id), getNutritionServings(id), rounded > getNutritionServings(id) ? 1 : -1))
+        : rounded;
+    saveAppState();
+}
+
+
+/**
  * Recipes matching a name query, in catalog order.
- * An empty query lists the catalog and hides hidden recipes unless "Show hidden"
- * is on. A non-empty query also matches hidden recipes by name, same as the
- * Select search box. Ad-hoc recipes are included unless includeAdhoc is false.
+ * Hidden recipes are excluded from both the catalog and search results unless
+ * "Show hidden" is on. Ad-hoc recipes are included unless includeAdhoc is false.
  * @param {string} query
  * @param {{ includeAdhoc?: boolean }} [opts]
  * @returns {Recipe[]}
@@ -1189,15 +1968,23 @@ function searchRecipes(query, opts = {}) {
     const q = query.toLowerCase();
     return [...state.recipes.values()].filter((recipe) => {
         if (!includeAdhoc && recipe.adhoc) return false;
-        if (q) return recipe.name.toLowerCase().includes(q);
-        return !recipe.hidden || state.showHidden;
+        if (recipe.hidden && !state.showHidden) return false;
+        return q ? recipe.name.toLowerCase().includes(q) : true;
     });
+}
+
+/** @returns {string} */
+function showHiddenToggleLabel() {
+    if (state.showHidden) return 'Hide hidden recipes';
+    const q = state.searchQuery.toLowerCase();
+    const count = q ? [...state.recipes.values()].filter(recipe => recipe.hidden && recipe.name.toLowerCase().includes(q)).length : 0;
+    return count > 0 ? `Show hidden recipes (${count})` : 'Show hidden recipes';
 }
 
 /** @returns {Recipe[]} */
 function getFilteredRecipes() {
-    // Hidden recipes are excluded from the unfiltered list, but still turn up
-    // when the user searches by name, or once "Show hidden" has been toggled on.
+    // Hidden recipes are excluded from both the list and search results until
+    // "Show hidden" has been toggled on.
     return searchRecipes(state.searchQuery).sort((a, b) => {
         const aAdhoc = a.adhoc ? 0 : 1;
         const bAdhoc = b.adhoc ? 0 : 1;
@@ -1239,9 +2026,23 @@ function recipeCookSeconds(recipe) {
         return keys;
     }
     let totalTime = 0;
-    for (const step of recipe.steps) {
+    let parallelStart = 0;
+    let parallelEnd = 0;
+    for (const step of cookSteps(recipe)) {
         if (step.prepOnly) continue;
+        if (!randomStepIncluded(step)) continue;
         if (step.type !== 'timer' && step.type !== 'gate') continue;
+        if (step.periodicStir) {
+            const keys = claimKeysForStep(step);
+            if (step.periodicStir.index === 1) {
+                parallelStart = keys.reduce((m, k) => Math.max(m, releaseAt.get(k) ?? 0), 0);
+                parallelEnd = parallelStart;
+            }
+            parallelEnd = Math.max(parallelEnd, parallelStart + (step.durationSeconds ?? 0));
+            for (const k of keys) releaseAt.set(k, parallelEnd);
+            totalTime = Math.max(totalTime, parallelEnd);
+            continue;
+        }
         const keys    = claimKeysForStep(step);
         const startAt = keys.reduce((m, k) => Math.max(m, releaseAt.get(k) ?? 0), 0);
         const endAt   = startAt + (step.durationSeconds ?? 0);
@@ -1251,25 +2052,13 @@ function recipeCookSeconds(recipe) {
     return totalTime;
 }
 
-/**
- * @param {number} seconds
- * @returns {string}
- */
-function formatCookTime(seconds) {
-    const totalMinutes = Math.ceil(seconds / 60);
-    if (totalMinutes < 60) return `${totalMinutes} min`;
-    const hrs  = Math.floor(totalMinutes / 60);
-    const mins = totalMinutes % 60;
-    return mins === 0 ? `${hrs} hr` : `${hrs} hr ${mins} min`;
-}
-
 // COOKING PLAN
 /**
  * @param {Recipe[]} recipes
  * @returns {Step[]}
  */
 function buildCookingPlan(recipes) {
-    const steps = recipes.flatMap(r => r.steps.filter(s => !s.prepOnly));
+    const steps = recipes.flatMap(r => cookSteps(r).filter(s => !s.prepOnly));
     const manualWaits = /** @type {Map<number, number[]>} */ (new Map());
     const manualStartWhens = /** @type {Map<number, number[]>} */ (new Map());
     steps.forEach(s => {
@@ -1312,17 +2101,100 @@ function buildCookingPlan(recipes) {
             ingClaims.set(ing, step.id);
         }
     }
+    /** @type {Map<number, number[]>} */
+    const parallelExits = new Map();
     for (const step of steps) {
         const startWhen = /** @type {Set<number>} */ (new Set());
         for (const id of (manualStartWhens.get(step.id) ?? [])) startWhen.add(id);
         if (startWhen.size > 0) step.startWhenIds = [...startWhen];
         const waitFor = /** @type {Set<number>} */ (new Set());
         for (const id of (manualWaits.get(step.id) ?? [])) waitFor.add(id);
-        for (const id of getBlockingIds(step)) waitFor.add(id);
+        const periodic = step.periodicStir;
+        if (!periodic || (periodic.index === 1 && periodic.role === 'timer')) {
+            for (const id of getBlockingIds(step)) {
+                for (const dependency of parallelExits.get(id) ?? [id]) waitFor.add(dependency);
+            }
+        }
         if (waitFor.size > 0) step.waitForIds = [...waitFor];
-        setClaims(step);
+        if (periodic) {
+            if (periodic.index === periodic.count && periodic.role === 'stir') {
+                const group = periodicStirGroup(step, steps);
+                parallelExits.set(step.id, group.map((member) => member.id));
+                for (const member of group) {
+                    for (const eq of member.equipment ?? []) equipClaims.set(`${member.recipeId}::eq::${eq}`, step.id);
+                    for (const ing of member.ingredients ?? []) {
+                        if (ing.name !== 'Water') ingClaims.set(ing, step.id);
+                    }
+                }
+            }
+        } else setClaims(step);
     }
-    return steps;
+    if (!steps.some((step) => step.oneIn)) return addCookCleanupSteps(steps);
+    const excluded = new Set(steps.filter((step) => !randomStepIncluded(step)).map((step) => step.id));
+    const kept = steps.filter((step) => !excluded.has(step.id));
+    /**
+     * @param {number} id
+     * @param {Set<number>} [seen]
+     * @returns {number[]}
+     */
+    function standIns(id, seen = new Set()) {
+        if (!excluded.has(id)) return [id];
+        if (seen.has(id)) return [];
+        seen.add(id);
+        const source = steps.find((step) => step.id === id);
+        return [...(source?.waitForIds ?? []), ...(source?.startWhenIds ?? [])].flatMap((dep) => standIns(dep, seen));
+    };
+    for (const step of kept) {
+        for (const key of /** @type {const} */ (['waitForIds', 'startWhenIds'])) {
+            if (!step[key]?.some((id) => excluded.has(id))) continue;
+            const ids = [...new Set(step[key].flatMap((id) => standIns(id)))];
+            if (ids.length) step[key] = ids;
+            else delete step[key];
+        }
+    }
+    return addCookCleanupSteps(kept);
+}
+
+/** @param {Step} step */
+function isCookCleanup(step) {
+    return step.type === 'cleanup' || /^Rinse pot and wipe dry/i.test(step.text);
+}
+
+/** @param {Step[]} steps */
+function addCookCleanupSteps(steps) {
+    const result = [...steps];
+    let generatedId = 0;
+    for (const recipeId of new Set(steps.map((step) => step.recipeId))) {
+        const recipeSteps = steps.filter((step) => step.recipeId === recipeId);
+        /** @type {Map<string, Step>} */
+        const lastUses = new Map();
+        for (const step of recipeSteps) {
+            if (step.type === 'info' || isCookCleanup(step)) continue;
+            for (const child of walkSteps([step])) {
+                for (const tool of matchStepTools(child)) lastUses.set(tool, step);
+            }
+        }
+        if (recipeId === 'steakhouse-roasted-vegetables') lastUses.delete('skillet');
+        for (const [tool, last] of lastUses) {
+            const existing = recipeSteps.find((step) => isCookCleanup(step) && matchStepTools(step).includes(tool));
+            if (existing) {
+                if (!(existing.waitForIds ?? []).includes(last.id)) existing.waitFor(last);
+            } else {
+                const step = Object.assign(cleanup(tool), { id: --generatedId, recipeId });
+                step.waitFor(last);
+                result.splice(result.indexOf(recipeSteps[recipeSteps.length - 1]) + 1, 0, step);
+            }
+        }
+        const cooldown = recipeSteps.find((step) => step.type === 'timer' && step.text === 'Let lentils cool before portioning');
+        if (cooldown) {
+            for (const step of result) {
+                if (step.recipeId !== recipeId || !isCookCleanup(step)) continue;
+                if (!matchStepTools(step).some((tool) => tool === 'pot' || tool === 'strainer')) continue;
+                if (!(step.waitForIds ?? []).includes(cooldown.id)) step.waitFor(cooldown);
+            }
+        }
+    }
+    return result;
 }
 
 // SHOPPING LIST
@@ -1330,11 +2202,12 @@ function buildCookingPlan(recipes) {
 function buildShoppingList() {
     const combined = /** @type {Map<string, Ingredient>} */ (new Map());
     getSelectedRecipes().forEach((recipe) => {
-        const servings = getServings(recipe.id);
-        for (const ingredient of stepIngredients(recipe.steps)) {
+        const servings = getCookServings(recipe.id);
+        const factor = recipeHasExplicitScales(recipe) ? 1 : servings;
+        for (const ingredient of stepIngredients(cookSteps(recipe, servings))) {
             if (isComposite(ingredient)) continue;
-            const key      = `${ingredient.name}-${ingredient.unit?.name ?? ''}`;
-            const addQty   = (ingredient.quantity ?? 0) * servings;
+            const key      = `${ingredient.name}-${ingredient.unit?.name ?? ''}${ingredient.defaultVariant ?? ''}`;
+            const addQty   = (ingredient.quantity ?? 0) * factor;
             const existing = combined.get(key);
             if (!existing) {
                 combined.set(key, /** @type {Ingredient} */ ({ ...ingredient, quantity: addQty }));
@@ -1347,8 +2220,7 @@ function buildShoppingList() {
 }
 
 // PANTRY INVENTORY
-// How much of each ingredient (name + unit) is already on hand, independent of
-// which recipes are selected. Persisted in localStorage so it survives reloads.
+// On-hand quantities, persisted in localStorage.
 const INVENTORY_KEY = 'recipe-inventory';
 
 /**
@@ -1391,8 +2263,51 @@ function saveInventory(inventory) {
  * @returns {string}
  */
 function inventoryKey(ingredient, byPackage) {
-    const base = `${ingredient.name}-${ingredient.unit?.name ?? ''}`;
+    const base = `${ingredient.name}-${ingredient.unit?.name ?? ''}${ingredient.defaultVariant ?? ''}`;
     return byPackage ? `${base}::pkg` : base;
+}
+
+// PANTRY STAPLES
+// Always-on-hand ingredients, keyed by name.
+const PANTRY_STAPLES_KEY = 'recipe-pantry-staples';
+const DEFAULT_PANTRY_STAPLES = ['Water', 'Ice Cube'];
+/** @type {Set<string>} */
+const shoppingChecked = new Set();
+let pantrySectionOpen = false;
+
+/**
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function normalizePantryStaples(value) {
+    if (!Array.isArray(value)) return [];
+    return [...new Set(value.filter((name) => typeof name === 'string' && name))];
+}
+
+/** @returns {Set<string>} */
+function loadPantryStaples() {
+    const raw = storageGet(PANTRY_STAPLES_KEY);
+    if (!raw) return new Set(DEFAULT_PANTRY_STAPLES);
+    try {
+        return new Set(normalizePantryStaples(JSON.parse(raw)));
+    } catch {
+        return new Set(DEFAULT_PANTRY_STAPLES);
+    }
+}
+
+/** @param {Set<string>} staples */
+function savePantryStaples(staples) {
+    storageSet(PANTRY_STAPLES_KEY, JSON.stringify([...staples]));
+}
+
+/** @param {Ingredient} ingredient */
+function pantryKey(ingredient) {
+    return ingredient.name;
+}
+
+/** @param {Ingredient} ingredient */
+function shoppingCheckKey(ingredient) {
+    return `${ingredient.name}-${ingredient.unit?.name ?? ''}${ingredient.defaultVariant ?? ''}`;
 }
 
 // NUTRITION + COST
@@ -1412,8 +2327,14 @@ function inventoryKey(ingredient, byPackage) {
  * @param {(key: keyof NutritionTotals) => number} fn
  * @returns {NutritionTotals}
  */
-const mapTotals = (fn) =>
-    /** @type {NutritionTotals} */ (Object.fromEntries(NUTRIENT_KEYS.map(key => [key, fn(key)])));
+const mapTotals = (fn) => {
+    const totals = /** @type {NutritionTotals} */ (Object.fromEntries(NUTRIENT_KEYS.map(key => [key, fn(key)])));
+    for (const key of MICRO_KEYS) {
+        const value = fn(key);
+        if (value) totals[key] = value;
+    }
+    return totals;
+};
 /** @returns {NutritionTotals} */
 const emptyTotals = () => mapTotals(() => 0);
 /**
@@ -1421,13 +2342,13 @@ const emptyTotals = () => mapTotals(() => 0);
  * @param {NutritionTotals} b
  * @returns {NutritionTotals}
  */
-const addTotals   = (a, b) => mapTotals(key => a[key] + b[key]);
+const addTotals   = (a, b) => mapTotals(key => (a[key] ?? 0) + (b[key] ?? 0));
 /**
  * @param {NutritionTotals} t
  * @param {number} n
  * @returns {NutritionTotals}
  */
-const scaleTotals = (t, n) => mapTotals(key => t[key] * n);
+const scaleTotals = (t, n) => mapTotals(key => (t[key] ?? 0) * n);
 
 /**
  * @param {Ingredient} ing
@@ -1444,6 +2365,8 @@ function isComposite(ing) {
 function selectedProduct(ing) {
     const ps = ing.products ?? [];
     if (ps.length === 0) return undefined;
+    const pinned = ing.defaultVariant ? ps.find(p => p.variant === ing.defaultVariant) : undefined;
+    if (pinned) return pinned;
     return ps.find(p => p.brand === ing.defaultBrand) ?? ps[0];
 }
 
@@ -1513,7 +2436,7 @@ function ingredientNutrition(ing) {
     return {
         status: 'ok',
         brand,
-        totals: mapTotals(key => (facts[key] ?? 0) * servingsUsed),
+        totals: mapTotals(key => ((/** @type {Partial<NutritionTotals>} */ (facts)[key] ?? 0) * servingsUsed)),
     };
 }
 
@@ -1522,9 +2445,10 @@ function ingredientNutrition(ing) {
  * @returns {CostResult}
  */
 function ingredientCost(ing) {
-    const product = selectedProduct(ing);
+    const preferred = preferredPurchase(ing);
+    const product = preferred?.product;
     if (!product) return { status: 'missing' };
-    const listing = cheapestListing(product);
+    const listing = preferred?.listing;
     if (!listing || listing.price === undefined || product.size === undefined || !product.sizeUnit) {
         return { status: 'missing' };
     }
@@ -1626,19 +2550,6 @@ function formatTotals(t, cost) {
 }
 
 /**
- * Nutrition line when any ingredient has data, else just the cost, else a placeholder.
- * @param {number} covered
- * @param {NutritionTotals} totals
- * @param {boolean} hasCost
- * @param {number} cost
- * @returns {string}
- */
-function totalsText(covered, totals, hasCost, cost) {
-    if (covered > 0) return formatTotals(totals, hasCost ? cost : undefined);
-    return hasCost ? `$${cost.toFixed(2)}` : '- no computable data';
-}
-
-/**
  * @param {number} covered
  * @param {number} total
  * @param {number} flagged
@@ -1724,6 +2635,7 @@ function announce(message) {
 function screen(title) {
     const root = getElement('app');
     clear(root);
+    root.className = '';
     root.appendChild(h('h1', { text: title }));
     return root;
 }
@@ -1755,15 +2667,83 @@ function backButton(label, onClick) {
     return h('button', { class: 'start-over-btn', text: label, on: { click: onClick } });
 }
 
-/** @param {string} recipeId */
-function addServing(recipeId) {
-    state.selectedRecipeIds.push(recipeId);
+/**
+ * @param {() => void} onClick
+ * @param {string} testid
+ * @param {string} [extraClass]
+ * @returns {HTMLButtonElement}
+ */
+function screenBackButton(onClick, testid, extraClass) {
+    const btn = backButton('← Back', onClick);
+    if (extraClass) btn.classList.add(extraClass);
+    btn.setAttribute('data-testid', testid);
+    return btn;
+}
+
+/**
+ * Put a Back control directly under the screen heading.
+ * @param {HTMLElement} root
+ * @param {() => void} [onClick]
+ */
+function prependScreenBackButton(root, onClick = () => goBack()) {
+    const top = screenBackButton(onClick, 'back-top', 'back-top');
+    const heading = root.querySelector('h1');
+    if (heading) heading.after(top);
+    else root.prepend(top);
+}
+
+/**
+ * Put a Back control after the screen content.
+ * @param {HTMLElement} root
+ * @param {() => void} [onClick]
+ */
+function appendScreenBackButton(root, onClick = () => goBack()) {
+    root.appendChild(screenBackButton(onClick, 'back-bottom'));
+}
+
+/**
+ * @param {string} recipeId
+ * @param {number} [initialScale]
+ */
+function addServing(recipeId, initialScale) {
+    const ref = resolveRecipeRef(recipeId);
+    const recipe = state.recipes.get(ref.id);
+    if (!recipe) return;
+    if (!recipe.scalable) {
+        if (getServings(ref.id) >= 1) return;
+        state.selectedRecipeIds.push(ref.id);
+        saveAppState();
+        return;
+    }
+    const current = getServings(ref.id);
+    if (!current) {
+        const start = initialScale ?? (recipeId !== ref.id ? ref.servings : recipeDefaultScale(recipe));
+        setCookScale(ref.id, start);
+        return;
+    }
+    if (recipe.allowedScales?.length) {
+        setCookScale(ref.id, steppedScale(recipe, current, 1));
+        return;
+    }
+    const copies = recipeId !== ref.id ? ref.servings : 1;
+    for (let n = 0; n < copies; n++) state.selectedRecipeIds.push(ref.id);
+    saveAppState();
 }
 
 /** @param {string} recipeId */
 function removeServing(recipeId) {
-    const idx = state.selectedRecipeIds.lastIndexOf(recipeId);
+    const id = resolveRecipeRef(recipeId).id;
+    const recipe = state.recipes.get(id);
+    const current = getServings(id);
+    if (recipe?.allowedScales?.length && current) {
+        const prev = steppedScale(recipe, current, -1);
+        setCookScale(id, prev === current ? 0 : prev);
+        return;
+    }
+    const idx = state.selectedRecipeIds.lastIndexOf(id);
     if (idx !== -1) state.selectedRecipeIds.splice(idx, 1);
+    if (!getServings(id)) delete state.nutritionServings[id];
+    saveAppState();
 }
 
 // COPY TO CLIPBOARD
@@ -1773,14 +2753,17 @@ function removeServing(recipeId) {
  */
 function getRecipeURL(recipeId) {
     const baseURL = window.location.origin + window.location.pathname;
-    return `${baseURL}?recipe=${recipeId}`;
+    const id = resolveRecipeRef(recipeId).id;
+    const servings = getCookServings(id);
+    return servings > 1 ? `${baseURL}?recipe=${id}&servings=${servings}` : `${baseURL}?recipe=${id}`;
 }
 
 /**
  * @param {string} recipeId
+ * @param {string} [extraClass]
  * @returns {HTMLButtonElement}
  */
-function createCopyButton(recipeId) {
+function createCopyButton(recipeId, extraClass) {
     const recipeName = state.recipes.get(recipeId)?.name ?? recipeId;
     const restingLabel = `Copy link to ${recipeName}`;
     /**
@@ -1793,16 +2776,16 @@ function createCopyButton(recipeId) {
         btn.setAttribute('aria-label', label);
         announce(label);
         setTimeout(() => {
-            btn.textContent = 'Copy';
+            btn.textContent = btn.dataset.copyLabel ?? 'Copy';
             btn.setAttribute('aria-label', restingLabel);
         }, 1500);
     };
     const btn = h('button', {
-        class: 'copy-link-btn', text: 'Copy', attrs: { 'aria-label': restingLabel }, testid: `copy-${recipeId}`,
+        class: extraClass ? `copy-link-btn ${extraClass}` : 'copy-link-btn',
+        text: 'Copy', attrs: { 'aria-label': restingLabel }, testid: `copy-${recipeId}`,
         on: {
             click: (ev) => {
                 ev.stopPropagation();
-                // Wrapped so a missing Clipboard API (plain-http LAN address) also reads "Copy failed".
                 Promise.resolve().then(() => navigator.clipboard.writeText(getRecipeURL(recipeId))).then(
                     () => flash('Copied', `Copied link to ${recipeName}`),
                     () => flash('Copy failed', `Copy failed for ${recipeName}`),
@@ -1817,20 +2800,16 @@ function createCopyButton(recipeId) {
 function unlockAudioContext() {
     if (state.audioUnlocked) return;
     state.audioUnlocked = true;
-    // Prime the *actual* alarm element with a direct, gesture-triggered play(), not a
-    // separate throwaway one - some browsers (notably Safari) grant "allowed to autoplay"
-    // per media element based on it having been played directly during a user gesture at
-    // least once, rather than unlocking playback page-wide. Without this, the alarm's
-    // audio.play() call - which always fires later from a setInterval callback, not a
-    // gesture - gets rejected with NotAllowedError the first time a real (non-test) timer
-    // tries to ring.
-    const wasMuted = audio.muted;
-    audio.muted = true;
+    audio = getAudio();
+    const alarm = /** @type {HTMLAudioElement} */ (audio);
+    // Prime the shared alarm element during a user gesture so later timer play() calls work.
+    const wasMuted = alarm.muted;
+    alarm.muted = true;
     audio.play().then(() => {
-        audio.pause();
-        audio.currentTime = 0;
-        audio.muted = wasMuted;
-    }).catch(() => { audio.muted = wasMuted; });
+        alarm.pause();
+        alarm.currentTime = 0;
+        alarm.muted = wasMuted;
+    }).catch(() => { alarm.muted = wasMuted; });
 }
 
 // SCREEN: SELECT
@@ -1842,14 +2821,12 @@ function renderSelectScreen() {
     })));
 
     if ([...state.recipes.values()].some(r => r.hidden)) {
-        const toggleLabel = () => state.showHidden ? 'Hide hidden recipes' : 'Show hidden recipes';
         const toggleBtn = h('button', {
-            class: 'show-hidden-toggle', text: toggleLabel(),
+            class: 'show-hidden-toggle', text: showHiddenToggleLabel(),
             on: {
                 click: () => {
                     setShowHidden(!state.showHidden);
                     renderRecipeList();
-                    toggleBtn.textContent = toggleLabel();
                 },
             },
         });
@@ -1863,6 +2840,8 @@ function renderSelectScreen() {
 function renderRecipeList() {
     const root = getElement('recipe-list');
     clear(root);
+    const toggle = root.ownerDocument.querySelector('.show-hidden-toggle');
+    if (toggle) toggle.textContent = showHiddenToggleLabel();
 
     const recipes = getFilteredRecipes();
 
@@ -1887,7 +2866,11 @@ function renderRecipeList() {
                     class: 'bundle-btn', testid: `bundle-${bundle.id}`, text: bundle.name,
                     on: {
                         click: () => {
-                            for (const id of bundle.recipeIds) addServing(id);
+                            for (const id of bundle.recipeIds) {
+                                const recipe = state.recipes.get(resolveRecipeRef(id).id);
+                                if (recipe && !recipe.scalable && getServings(recipe.id) >= 1) continue;
+                                addServing(id, getServings(resolveRecipeRef(id).id) ? undefined : resolveRecipeRef(id).servings);
+                            }
                             unlockAudioContext();
                             refreshSelect();
                         },
@@ -1909,35 +2892,48 @@ function renderRecipeList() {
         if (groupName) root.appendChild(h('h2', { text: groupName, class: 'group-heading' }));
 
         groupRecipes.forEach((recipe) => {
-            const count = getServings(recipe.id);
+            const count = getCookServings(recipe.id) || getServings(recipe.id);
             const btn = h('button', {
                 class: 'recipe-btn', testid: `recipe-${recipe.id}`,
                 on: {
                     click: () => {
                         addServing(recipe.id);
                         unlockAudioContext();
-                        announce(`Added a serving of ${recipe.name}. ${getServings(recipe.id)} selected.`);
+                        announce(recipe.scalable
+                            ? `Added a serving of ${recipe.name}. ${getCookServings(recipe.id)} selected.`
+                            : `Selected ${recipe.name}.`);
                         refreshSelect();
                     },
                 },
             },
                 h('span', { text: recipe.name }),
+                recipe.scalable && h('span', { class: 'scale-badge' }, scaleBadgeLabel(recipe), srOnly('Supports batch scaling')),
                 recipe.hidden && h('span', { class: 'hidden-badge', text: 'hidden' }),
-                count > 1 && h('span', { class: 'count-badge', text: `×${count}` }),
+                (count > 1 || (count === 1 && recipeDefaultScale(recipe) > 1)) && h('span', { class: 'count-badge', text: `×${count}` }),
             );
             btn.classList.toggle('selected', count > 0);
 
+            const removeSelectRecipe = isLowestScale(recipe, getServings(recipe.id));
             const minusBtn = h('button', {
-                class: 'count-minus-btn', text: '−', testid: `remove-serving-${recipe.id}`,
+                class: removeSelectRecipe ? 'count-minus-btn nutrition-trash-btn select-trash-btn' : 'count-minus-btn',
+                ...(removeSelectRecipe ? { attrs: { 'aria-label': `Remove ${recipe.name}` } } : { text: '−' }),
+                testid: `remove-serving-${recipe.id}`,
                 on: {
                     click: (ev) => {
                         ev.stopPropagation();
-                        removeServing(recipe.id);
-                        announce(`Removed a serving of ${recipe.name}. ${getServings(recipe.id)} selected.`);
+                        if (removeSelectRecipe) {
+                            setCookScale(recipe.id, 0);
+                            saveAppState();
+                        } else {
+                            removeServing(recipe.id);
+                        }
+                        announce(recipe.scalable
+                            ? `Removed a serving of ${recipe.name}. ${getCookServings(recipe.id)} selected.`
+                            : `Removed ${recipe.name}.`);
                         refreshSelect();
                     },
                 },
-            }, srOnly(`Remove one serving of ${recipe.name}`));
+            }, removeSelectRecipe ? nutritionTrashIcon() : srOnly(`Remove one serving of ${recipe.name}`));
             minusBtn.style.visibility = count > 0 ? 'visible' : 'hidden';
 
             const lastBtn = recipe.adhoc
@@ -1984,9 +2980,14 @@ function appendAddIngredientButton(root) {
 function updateActionButtons() {
     const actions = getElement('actions');
     clear(actions);
-    if (state.selectedRecipeIds.length === 0) return;
-
     const selectedRecipes = getSelectedRecipes();
+    if (state.selectedRecipeIds.length === 0) {
+        actions.appendChild(h('button', {
+            class: 'action-btn action-btn-nutrition', testid: 'open-nutrition', text: '📊 Nutrition',
+            on: { click: () => navigateTo('nutrition') },
+        }));
+        return;
+    }
     const hasPrep     = selectedRecipes.some(r => [...walkSteps(r.steps)].some(s => s.prep));
     const hasCookable = selectedRecipes.some(r => !r.adhoc);
     /**
@@ -1996,26 +2997,66 @@ function updateActionButtons() {
     const buttons = [
         ['🛒 Go Shopping',   'shopping',  'action-btn',                      'go-shopping',   true],
         ['📊 Nutrition',     'nutrition', 'action-btn action-btn-nutrition', 'open-nutrition', true],
+        ['Log recipes',      'nutrition', 'action-btn',                      'log-selected-recipes', true],
         ['📅 Plan',          'plan',      'action-btn action-btn-plan',      'open-plan',      true],
         ['🔪 Prep',          'prep',      'action-btn action-btn-prep',      'open-prep',      hasPrep],
         ['🍳 Start Cooking', 'cooking',   'action-btn',                      'start-cooking',  hasCookable],
     ];
     for (const [label, screen, className, testid, show] of buttons) {
         if (!show) continue;
-        actions.appendChild(h('button', { class: className, testid, text: label, on: { click: () => navigateTo(screen) } }));
+        actions.appendChild(h('button', {
+            class: className, testid, text: label,
+            on: { click: () => testid === 'log-selected-recipes' ? logSelectedRecipes() : navigateTo(screen) },
+        }));
     }
+    actions.appendChild(h('button', {
+        class: 'action-btn', testid: 'clear-selection', text: 'Clear selection',
+        on: { click: () => clearRecipeSelection() },
+    }));
+}
+
+function logSelectedRecipes() {
+    for (const recipe of getSelectedRecipes()) logRecipeToTracker(recipe.id);
+    navigateTo('nutrition');
 }
 
 // SCREEN: SHOPPING
-function renderShoppingScreen() {
+/** @param {boolean} [keepChecks] */
+function renderShoppingScreen(keepChecks = false) {
     const root = screen('Shopping List');
+    prependScreenBackButton(root);
     const inventory = loadInventory();
+    const staples = loadPantryStaples();
+    if (!keepChecks) shoppingChecked.clear();
 
-    buildShoppingList().forEach((ingredient) => {
-        const panel = h('div', { class: 'panel' }, h('span', { text: formatIngredient(ingredient) }));
+    const clearBtn = h('button', {
+        class: 'shop-clear-btn',
+        text: 'Clear checked',
+        testid: 'clear-checked',
+        hidden: shoppingChecked.size === 0,
+        on: {
+            click: () => {
+                shoppingChecked.clear();
+                root.querySelectorAll('.shopping-item.completed').forEach((panel) => panel.classList.remove('completed'));
+                clearBtn.hidden = true;
+                announce('Cleared checked items');
+            },
+        },
+    });
+    root.appendChild(clearBtn);
+
+    const active = /** @type {Ingredient[]} */ ([]);
+    const pantry = /** @type {Ingredient[]} */ ([]);
+    for (const ingredient of buildShoppingList()) {
+        (staples.has(pantryKey(ingredient)) ? pantry : active).push(ingredient);
+    }
+
+    active.forEach((ingredient) => {
+        const checkKey = shoppingCheckKey(ingredient);
+        const panel = h('div', { class: shoppingChecked.has(checkKey) ? 'panel shopping-item completed' : 'panel shopping-item' }, h('span', { text: formatIngredient(ingredient) }));
 
         const required    = ingredient.quantity ?? 0;
-        const product      = selectedProduct(ingredient);
+        const product      = preferredPurchase(ingredient)?.product ?? selectedProduct(ingredient);
         // Track "have" in whole packages by default - size/sizeUnit already describe
         // one real container for almost every product. Bulk items (cabbage sold loose
         // per lb) opt out via `bulk`, falling back to entering the recipe unit directly
@@ -2082,12 +3123,11 @@ function renderShoppingScreen() {
         ));
 
         const products = ingredient.products ?? [];
-        // One row per (product, listing) pair - a single product can have several listings
-        // (e.g. the same item sold on Amazon and on the brand's own site at different prices).
         const pairs = products.flatMap((product) => (product.listings ?? []).map((listing) => ({ product, listing })));
         if (pairs.length > 0) {
-            const chosenProduct = selectedProduct(ingredient);
-            const chosenListing = chosenProduct ? cheapestListing(chosenProduct) : undefined;
+            const preferred = preferredPurchase(ingredient);
+            const chosenProduct = preferred?.product;
+            const chosenListing = preferred?.listing;
             /**
              * @param {number | undefined} price
              * @param {number | undefined} size
@@ -2099,8 +3139,8 @@ function renderShoppingScreen() {
             panel.appendChild(h('div', { class: 'purchase-links' }, ...sorted.map(({ product, listing }) => {
                 const isChosen = product === chosenProduct && listing === chosenListing;
                 const unitName = product.sizeUnit?.name ?? 'unit';
-                const variant = product.variant ? ` ${product.variant}` : '';
-                const where   = listing.store ? ` · ${listing.store}` : '';
+                const brandVariant = uniqueFoodName([product.brand, product.variant]);
+                const where   = listing.subscribeAndSave ? ' · Subscribe & Save' : (listing.store ? ` · ${listing.store}` : '');
                 const pkg     = listing.price !== undefined && product.size !== undefined
                     ? ` - $${listing.price} / ${product.size} ${product.sizeUnit?.name ?? ''}`.trimEnd()
                     : '';
@@ -2116,422 +3156,531 @@ function renderShoppingScreen() {
                     ? ` · S&S ${sasPercent}% $${sasPrice.toFixed(2)}${sasPpu}` : '';
                 const pick    = isChosen ? ' ✓' : '';
                 return h('a', {
-                    href: listing.link ?? '#', target: '_blank', class: isChosen ? 'purchase-link default-product' : 'purchase-link',
-                    text: `${product.brand}${variant}${where}${pkg}${ppu}${sas}${pick}`,
+                    href: listing.link ?? '#', target: '_blank', rel: 'noopener noreferrer',
+                    class: isChosen ? 'purchase-link default-product' : 'purchase-link',
+                    text: `${brandVariant}${where}${pkg}${ppu}${sas}${pick}`,
                 });
             })));
         }
 
+        panel.appendChild(h('button', {
+            class: 'pantry-toggle',
+            text: 'Pantry',
+            attrs: { 'aria-label': `Mark ${ingredient.name} as pantry staple` },
+            on: {
+                click: (ev) => {
+                    ev.stopPropagation();
+                    staples.add(pantryKey(ingredient));
+                    savePantryStaples(staples);
+                    shoppingChecked.delete(checkKey);
+                    announce(`${ingredient.name} moved to pantry staples`);
+                    renderShoppingScreen(true);
+                },
+            },
+        }));
         panel.addEventListener('click', (ev) => {
-            const tag = (/** @type {HTMLElement} */ (ev.target)).tagName;
-            if (tag === 'A' || tag === 'INPUT' || tag === 'LABEL') return;
+            if ((/** @type {HTMLElement} */ (ev.target)).closest('a, input, label, button')) return;
             panel.classList.toggle('completed');
+            if (panel.classList.contains('completed')) shoppingChecked.add(checkKey);
+            else shoppingChecked.delete(checkKey);
+            clearBtn.hidden = shoppingChecked.size === 0;
         });
         root.appendChild(panel);
     });
 
-    root.appendChild(createStartOverButton());
-}
-
-// MACRO TARGETS PANEL
-/**
- * @param {NutritionTotals} grand
- * @returns {HTMLElement}
- */
-function renderMacroTargetsPanel(grand) {
-    const panel = h('div', { class: 'panel macro-targets' },
-        h('div', { class: 'macro-targets-title', text: 'Daily Targets' }),
-        h('div', { class: 'macro-row macro-header' }, ...['', 'Target', 'Eaten', 'Remaining'].map(text => h('span', { text }))),
-    );
-
-    const totalCals = grand.calories > 0 ? grand.calories : null;
-    /**
-     * @param {number | null} grams
-     * @param {number} calsPerGram
-     * @returns {string}
-     */
-    const pct = (grams, calsPerGram) =>
-        grams !== null && totalCals ? ` (${Math.round((grams * calsPerGram / totalCals) * 100)}%)` : '';
-
-    const totalMacroG = grand.protein + grand.fat + grand.carbs;
-    /**
-     * @param {number | null} grams
-     * @returns {string}
-     */
-    const macroPct = (grams) =>
-        grams !== null && totalMacroG > 0 ? ` / ${Math.round((grams / totalMacroG) * 100)}%` : '';
-
-    /**
-     * @param {number} v
-     * @returns {number}
-     */
-    const round1 = (v) => Math.round(v * 10) / 10;
-    /** @type {{ label: string; key: keyof typeof macroTargets; unit: string; round?: (v: number) => number; calsPerGram?: number; macro?: boolean; indent?: boolean; cap?: boolean }[]} */
-    const rowDefs = [
-        { label: 'Calories',    key: 'calories',     unit: 'kcal' },
-        { label: 'Protein',     key: 'protein',      unit: 'g',  calsPerGram: 4, macro: true },
-        { label: 'Fat',         key: 'fat',          unit: 'g',  calsPerGram: 9, macro: true },
-        { label: '↳ Sat Fat',   key: 'saturatedFat', unit: 'g',  calsPerGram: 9, round: round1, indent: true, cap: true },
-        { label: '↳ Trans Fat', key: 'transFat',     unit: 'g',  calsPerGram: 9, round: round1, indent: true, cap: true },
-        { label: 'Carbs',       key: 'carbs',        unit: 'g',  calsPerGram: 4, macro: true },
-        { label: 'Fiber',       key: 'fiber',        unit: 'g' },
-        { label: 'Sodium',      key: 'sodium',       unit: 'mg', cap: true },
-    ];
-    const rows = rowDefs.map((def) => {
-        const grams = grand[def.key] > 0 ? grand[def.key] : null;
-        return {
-            ...def,
-            actual:   grams === null ? null : (def.round ?? Math.round)(grams),
-            calPct:   def.calsPerGram ? pct(grams, def.calsPerGram) : undefined,
-            macroPct: def.macro ? macroPct(grams) : undefined,
-        };
-    });
-
-    rows.forEach(({ label, key, actual, unit, indent, cap, calPct, macroPct }) => {
-        const initRemaining = actual !== null ? macroTargets[key] - actual : null;
-        /** @param {number | null} rem */
-        const remainClass = (rem) => {
-            if (rem === null) return 'macro-remaining';
-            if (cap) return rem < 0 ? 'macro-remaining over' : rem === 0 ? 'macro-remaining met' : 'macro-remaining';
-            return rem <= 0 ? 'macro-remaining met' : 'macro-remaining';
-        };
-        /** @param {number | null} rem */
-        const remainText = (rem) => {
-            if (rem === null) return '-';
-            if (cap) return rem < 0 ? `${Math.round(-rem)} ${unit} over` : rem === 0 ? '✓ at limit' : `${Math.round(rem)} ${unit} left`;
-            return rem > 0 ? `${Math.round(rem)} ${unit}` : '✓ met';
-        };
-        const remainEl = h('span', { class: remainClass(initRemaining), text: remainText(initRemaining) });
-        const input = h('input', {
-            type: 'number', min: '0', class: 'macro-target-input', value: String(macroTargets[key]),
-            on: {
-                change: () => {
-                    const v = parseFloat(input.value);
-                    if (!isNaN(v) && v > 0) {
-                        macroTargets[key] = v;
-                        const newRemaining = actual !== null ? v - actual : null;
-                        remainEl.textContent = remainText(newRemaining);
-                        remainEl.className   = remainClass(newRemaining);
-                    }
-                },
-            },
+    if (pantry.length > 0) {
+        const details = h('details', { class: 'pantry-staples', testid: 'pantry-staples' },
+            h('summary', { text: `Pantry staples (${pantry.length})` }),
+        );
+        if (pantrySectionOpen) details.setAttribute('open', '');
+        details.addEventListener('toggle', () => { pantrySectionOpen = details.hasAttribute('open'); });
+        pantry.forEach((ingredient) => {
+            details.appendChild(h('div', { class: 'pantry-row' },
+                h('span', { text: formatIngredient(ingredient) }),
+                h('button', {
+                    class: 'pantry-unmark',
+                    text: 'Need it',
+                    attrs: { 'aria-label': `Move ${ingredient.name} back to the shopping list` },
+                    on: {
+                        click: () => {
+                            staples.delete(pantryKey(ingredient));
+                            savePantryStaples(staples);
+                            pantrySectionOpen = true;
+                            announce(`${ingredient.name} moved back to the shopping list`);
+                            renderShoppingScreen(true);
+                        },
+                    },
+                }),
+            ));
         });
-
-        panel.appendChild(h('div', { class: 'macro-row' + (indent ? ' macro-row-indent' : '') },
-            h('span', { class: 'macro-label' + (indent ? ' macro-label-sub' : ''), text: label }),
-            h('span', { class: 'macro-target-wrap' }, input, h('span', { class: 'macro-unit-label', text: unit })),
-            h('span', { class: 'macro-actual', text: actual !== null ? `${actual} ${unit}${calPct ?? ''}${macroPct ?? ''}` : '-' }),
-            remainEl,
-        ));
-    });
-
-    return panel;
-}
-
-// RECIPE SUGGESTIONS
-/**
- * @typedef {Object} SuggestedRecipe
- * @property {Recipe} recipe
- * @property {number} score
- * @property {NutritionTotals} totals
- */
-
-/**
- * @param {NutritionTotals} grand
- * @returns {SuggestedRecipe[]}
- */
-function buildRecipeSuggestions(grand) {
-    const remCals = macroTargets.calories - grand.calories;
-    if (remCals < 50) return [];  // nearly full - no suggestions needed
-
-    const remaining = {
-        calories: Math.max(0, remCals),
-        protein:  Math.max(0, macroTargets.protein - grand.protein),
-        fat:      Math.max(0, macroTargets.fat     - grand.fat),
-        carbs:    Math.max(0, macroTargets.carbs   - grand.carbs),
-    };
-
-    /** @type {SuggestedRecipe[]} */
-    const results = [];
-
-    for (const recipe of state.recipes.values()) {
-        if (recipe.adhoc) continue;
-        const nutr = recipeNutrition(recipe);
-        if (nutr.covered === 0) continue;
-
-        const t = nutr.totals;
-        const macros = [
-            { val: t.calories, rem: remaining.calories, w: 0.4 },
-            { val: t.protein,  rem: remaining.protein,  w: 0.3 },
-            { val: t.fat,      rem: remaining.fat,      w: 0.15 },
-            { val: t.carbs,    rem: remaining.carbs,    w: 0.15 },
-        ];
-
-        let score = 0;
-        let totalWeight = 0;
-        for (const { val, rem, w } of macros) {
-            if (rem <= 0) continue;
-            score += Math.min(val / rem, 1) * w;
-            totalWeight += w;
-        }
-        if (totalWeight === 0) continue;
-        score /= totalWeight;
-
-        // Penalise recipes that would meaningfully bust cap nutrients
-        const sodiumRemaining = macroTargets.sodium - grand.sodium;
-        if (sodiumRemaining > 0 && t.sodium > sodiumRemaining * 1.5) score *= 0.7;
-        const satFatRemaining = macroTargets.saturatedFat - grand.saturatedFat;
-        if (satFatRemaining > 0 && t.saturatedFat > satFatRemaining * 1.5) score *= 0.8;
-
-        results.push({ recipe, score, totals: t });
+        root.appendChild(details);
     }
 
-    return results.sort((a, b) => b.score - a.score).slice(0, 3);
+    appendScreenBackButton(root);
+}
+
+/** @param {any} food @param {string} key */
+function trackerNutrientValue(food, key) {
+    const raw = food?.[key];
+    const value = typeof raw === 'number' ? raw : Number(raw?.value);
+    return Number.isFinite(value) ? value : 0;
+}
+
+/** @param {number} quantity */
+function formatTrackerQty(quantity) {
+    return String(Math.round(quantity * 1000) / 1000);
+}
+
+/** @param {number} value */
+function formatMacro(value) {
+    return String(Math.round(value * 10) / 10);
+}
+
+function trackerMenuGroups() {
+    const catalog = trackerCatalog();
+    return [
+        { label: 'Staples', kind: 'staple', items: catalog.staples },
+        { label: 'Products', kind: 'product', items: catalog.products },
+        { label: 'Recipes', kind: 'recipe', items: catalog.recipes },
+    ];
+}
+
+/** @param {'merge' | 'replace'} mode */
+function applyPendingTrackerUrl(mode) {
+    if (!trackerPendingUrl) return;
+    trackerSelected = mode === 'merge' ? mergeTrackerSelections(trackerSelected, trackerPendingUrl) : { ...trackerPendingUrl };
+    trackerPendingUrl = null;
+    if (mode !== 'merge') {
+        state.selectedRecipeIds = [];
+        state.nutritionServings = {};
+        nutritionExclusions.clear();
+        saveAppState();
+    }
+    persistTrackerSelection();
+    announce(mode === 'merge' ? 'Merged link foods into the log.' : 'Replaced the log with link foods.');
+    renderNutritionScreen();
+}
+
+/** @param {string} recipeId */
+function logRecipeToTracker(recipeId) {
+    const recipe = state.recipes.get(recipeId);
+    const quantity = Math.max(1, getNutritionServings(recipeId) || 1);
+    addTrackerFood(`recipe:${recipeId}`, quantity);
+    announce(`Logged ${recipe?.name ?? recipeId} to today's food log.`);
+}
+
+/** @param {string} key @param {number} [quantity] */
+function addTrackerFood(key, quantity = 1) {
+    const food = resolveTrackerFood(trackerFoods(), key);
+    if (!food?.key) return;
+    trackerSelected[food.key] = (trackerSelected[food.key] || 0) + quantity;
+    persistTrackerSelection();
+    announce(`Added ${/** @type {any} */ (food).name ?? food.key}. Quantity ${formatTrackerQty(trackerSelected[food.key])}.`);
+    if (state.screen === 'nutrition') renderNutritionScreen();
+}
+
+/** @param {string} key @param {number} quantity */
+function setTrackerFoodQuantity(key, quantity) {
+    const food = resolveTrackerFood(trackerFoods(), key);
+    if (!food?.key) return;
+    if (!(quantity > 0)) delete trackerSelected[food.key];
+    else trackerSelected[food.key] = quantity;
+    persistTrackerSelection();
+    if (state.screen === 'nutrition') renderNutritionScreen();
+}
+
+/**
+ * @param {any} food
+ * @param {number} quantity
+ * @returns {NutritionTotals}
+ */
+function trackerFoodTotals(food, quantity) {
+    /** @type {NutritionTotals} */
+    const totals = {
+        calories: trackerNutrientValue(food, 'calories') * quantity,
+        fat: trackerNutrientValue(food, 'total_fat') * quantity,
+        saturatedFat: trackerNutrientValue(food, 'saturated_fat') * quantity,
+        transFat: 0,
+        cholesterol: 0,
+        carbs: trackerNutrientValue(food, 'carbs') * quantity,
+        sodium: trackerNutrientValue(food, 'sodium') * quantity,
+        sugar: trackerNutrientValue(food, 'sugar') * quantity,
+        protein: trackerNutrientValue(food, 'protein') * quantity,
+        fiber: trackerNutrientValue(food, 'fiber') * quantity,
+    };
+    for (const key of MICRO_KEYS) {
+        const value = trackerNutrientValue(food, key) * quantity;
+        if (value) totals[key] = value;
+    }
+    return totals;
+}
+
+/** @param {string} recipeId */
+function dropNutritionRecipe(recipeId) {
+    const id = resolveRecipeRef(recipeId).id;
+    state.selectedRecipeIds = state.selectedRecipeIds.filter(selected => selected !== id);
+    delete state.nutritionServings[id];
+    nutritionExclusions.delete(id);
+    if (state.recipes.get(id)?.adhoc) state.recipes.delete(id);
+    saveAppState();
+    renderNutritionScreen();
+}
+
+/**
+ * @param {string} cls
+ * @param {string} text
+ * @param {string} hidden
+ * @param {() => void} onClick
+ * @param {string} [testid]
+ */
+function nutritionControl(cls, text, hidden, onClick, testid) {
+    return h('button', {
+        class: cls, text, testid,
+        on: { click: onClick },
+    }, srOnly(hidden));
+}
+
+/** @returns {SVGSVGElement} */
+function nutritionTrashIcon() {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '20');
+    svg.setAttribute('height', '20');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    for (const d of ['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6', 'M10 11v6', 'M14 11v6']) {
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', d);
+        svg.appendChild(path);
+    }
+    return svg;
+}
+
+/**
+ * @param {string} name
+ * @param {() => void} onClick
+ * @param {string} testid
+ */
+function nutritionTrashControl(name, onClick, testid) {
+    return h('button', {
+        class: 'nutrition-serving-btn nutrition-trash-btn',
+        testid,
+        attrs: { 'aria-label': `Remove ${name}` },
+        on: { click: onClick },
+    }, nutritionTrashIcon());
+}
+
+/**
+ * @param {number} quantity
+ * @param {string} name
+ * @param {() => void} onRemove
+ * @param {() => void} onDecrement
+ * @param {string} testid
+ */
+function nutritionMinusOrTrash(quantity, name, onRemove, onDecrement, testid) {
+    if (quantity <= 1) return nutritionTrashControl(name, onRemove, testid);
+    return nutritionControl('nutrition-serving-btn', '−', `Remove one serving of ${name}`, onDecrement, testid);
+}
+
+/**
+ * @param {NutritionTotals} totals
+ * @returns {HTMLTableCellElement[]}
+ */
+function nutritionMetricCells(totals) {
+    return [
+        h('td', { text: String(Math.round(totals.calories)) }),
+        h('td', { text: formatMacro(totals.protein) }),
+        h('td', { text: formatMacro(totals.carbs) }),
+        h('td', { text: formatMacro(totals.fat) }),
+    ];
 }
 
 // SCREEN: NUTRITION
 function renderNutritionScreen() {
+    loadTrackerSelection();
     const root = screen('Nutrition');
-    const recipes = getSelectedRecipes();
+    root.classList.add('nutrition-screen');
+    prependScreenBackButton(root);
 
-    if (recipes.length === 0) {
-        root.append(h('p', { class: 'empty', text: 'No recipes selected.' }), createStartOverButton());
-        return;
+    if (trackerPendingUrl) {
+        root.appendChild(h('div', { class: 'nutrition-url-choice', testid: 'tracker-url-choice' },
+            h('p', { text: 'This link has foods that differ from the current list.' }),
+            h('button', { testid: 'tracker-url-merge', text: 'Merge', on: { click: () => applyPendingTrackerUrl('merge') } }),
+            h('button', { testid: 'tracker-url-replace', text: 'Replace', on: { click: () => applyPendingTrackerUrl('replace') } }),
+        ));
+    }
+    if (trackerUnknown.length) {
+        root.appendChild(h('p', { class: 'nutrition-unknown', testid: 'tracker-unknown', text: trackerUnknownNotice(trackerUnknown) }));
     }
 
-    const perRecipe = recipes.map(r => ({
-        recipe:    r,
-        servings:  getServings(r.id),
-        nutrition: recipeNutrition(r),
+    const recipes = getSelectedRecipes();
+    const selectedIds = new Set(recipes.map(recipe => recipe.id));
+    const foods = trackerFoods();
+    const logged = Object.keys(trackerSelected).flatMap((key) => {
+        const food = foods[key];
+        if (!food) return [];
+        if (food.kind === 'recipe' && selectedIds.has(key.slice('recipe:'.length))) return [];
+        return [{ key, food, quantity: trackerSelected[key] }];
+    });
+
+    const recipeRows = recipes.map((recipe) => {
+        const servings = getNutritionServings(recipe.id);
+        const nutrition = recipeNutrition(recipe);
+        const excluded = getNutritionExcluded(recipe.id);
+        const totals = scaleTotals(nutrition.breakdown.reduce(
+            (acc, row) => excluded.has(row.ing) || row.result.status !== 'ok' ? acc : addTotals(acc, row.result.totals),
+            emptyTotals(),
+        ), servings);
+        const cost = nutrition.breakdown.reduce(
+            (acc, row) => excluded.has(row.ing) || row.costResult.status !== 'ok' ? acc : acc + row.costResult.cost,
+            0,
+        ) * servings;
+        return { recipe, servings, nutrition, excluded, totals, cost };
+    });
+
+    const foodRows = logged.map(({ key, food, quantity }) => ({
+        key, food, quantity, totals: trackerFoodTotals(food, quantity),
     }));
 
-    // Pre-compute effective totals per recipe, zeroing out excluded ingredients
-    const perRecipeEff = perRecipe.map(({ recipe, servings, nutrition }) => {
-        const excluded = getNutritionExcluded(recipe.id);
-        const effTotals = nutrition.breakdown.reduce(
-            (acc, b) => excluded.has(b.ing) || b.result.status !== 'ok' ? acc : addTotals(acc, b.result.totals),
-            emptyTotals()
-        );
-        const effCost = nutrition.breakdown.reduce(
-            (acc, b) => excluded.has(b.ing) || b.costResult.status !== 'ok' ? acc : acc + b.costResult.cost,
-            0
-        );
-        return { recipe, servings, nutrition, excluded, effTotals, effCost };
-    });
+    const grand = [...recipeRows, ...foodRows].reduce((acc, row) => addTotals(acc, row.totals), emptyTotals());
+    const gCovered = recipeRows.reduce((sum, row) => sum + row.nutrition.covered, 0);
+    const gFlagged = recipeRows.reduce((sum, row) => sum + row.nutrition.missing + row.nutrition.uncomputable, 0);
+    const gTotal = recipeRows.reduce((sum, row) => sum + row.nutrition.total, 0);
+    const gCostMissing = recipeRows.reduce((sum, row) => sum + row.nutrition.costMissing, 0);
+    const grandCost = recipeRows.reduce((sum, row) => sum + row.cost, 0);
+    const hasCostData = gTotal > gCostMissing;
 
-    // ── Grand total ──────────────────────────────────────────
-    // Deselected recipes (nutritionRecipeExclusions) contribute nothing to the grand total.
-    const grand         = perRecipeEff.reduce((acc, p) => nutritionRecipeExclusions.has(p.recipe.id) ? acc : addTotals(acc, scaleTotals(p.effTotals, p.servings)), emptyTotals());
-    const grandCost     = perRecipeEff.reduce((acc, p) => nutritionRecipeExclusions.has(p.recipe.id) ? acc : acc + p.effCost * p.servings, 0);
-    const gCovered      = perRecipe.reduce((a, p) => a + p.nutrition.covered, 0);
-    const gFlagged      = perRecipe.reduce((a, p) => a + p.nutrition.missing + p.nutrition.uncomputable, 0);
-    const gTotal        = perRecipe.reduce((a, p) => a + p.nutrition.total, 0);
-    const gCostMissing  = perRecipe.reduce((a, p) => a + p.nutrition.costMissing, 0);
-    const grandServings = perRecipe.reduce((a, p) => a + p.servings, 0);
-    const hasCostData   = gTotal > gCostMissing;
-
-    const totalTitle = recipes.length > 1
-        ? `All selected recipes (${grandServings} serving${grandServings === 1 ? '' : 's'})`
-        : perRecipe[0].servings === 1 ? recipes[0].name : `${recipes[0].name} ×${perRecipe[0].servings}`;
-    root.appendChild(h('div', { class: 'panel nutrition-total' },
-        h('div', { class: 'nutrition-total-title', text: totalTitle }),
-        h('div', { class: 'nutrition-values', text: totalsText(gCovered, grand, hasCostData, grandCost) }),
-        // 30-day cost projection
-        hasCostData && h('div', { class: 'nutrition-monthly-cost', text: `$${(grandCost * 30).toFixed(2)} / 30 days` }),
-        gCostMissing > 0 && hasCostData && h('div', {
-            class: 'nutrition-cost-note',
-            text: `⚠ cost is partial - ${gCostMissing} ingredient${gCostMissing === 1 ? '' : 's'} missing price data`,
-        }),
-        h('div', {
-            class: 'nutrition-coverage' + (gFlagged > 0 ? ' flagged' : ''),
-            text: (gFlagged > 0 ? '⚠ ' : '') + coverageLabel(gCovered, gTotal, gFlagged),
-        }),
-    ));
-    root.appendChild(renderMacroTargetsPanel(grand));
-
-    /**
-     * ── Bulk select/unselect ─────────────────────────────────
-     * @param {string} text
-     * @param {(id: string) => void} apply
-     */
-    const bulkButton = (text, apply) => h('button', {
-        class: 'nutrition-bulk-btn', text,
-        on: { click: () => { recipes.forEach(r => apply(r.id)); renderNutritionScreen(); } },
-    });
-    root.appendChild(h('div', { class: 'nutrition-bulk-actions' },
-        bulkButton('Select All', id => nutritionRecipeExclusions.delete(id)),
-        bulkButton('Unselect All', id => nutritionRecipeExclusions.add(id)),
+    const table = h('table', { class: 'nutrition-main-table', testid: 'nutrition-main-table' },
+        h('caption', { id: 'nutrition-main-caption', text: 'Main nutrition' }),
+        h('thead', {}, h('tr', {},
+            h('th', { attrs: { scope: 'col' }, text: 'Item' }),
+            h('th', { attrs: { scope: 'col' }, text: 'Calories' }),
+            h('th', { attrs: { scope: 'col' }, text: 'Protein' }),
+            h('th', { attrs: { scope: 'col' }, text: 'Carbs' }),
+            h('th', { attrs: { scope: 'col' }, text: 'Fat' }),
+        )),
+    );
+    const body = h('tbody');
+    body.appendChild(h('tr', { class: 'nutrition-total-row', testid: 'nutrition-total-row' },
+        h('th', { attrs: { scope: 'row' }, text: 'Total' }),
+        ...nutritionMetricCells(grand),
     ));
 
-    /**
-     * Header buttons re-render the screen; stopPropagation keeps the header from toggling first.
-     * @param {string} cls
-     * @param {string} text
-     * @param {string} hidden
-     * @param {() => void} onClick
-     */
-    const headerButton = (cls, text, hidden, onClick) => h('button', {
-        class: cls, text,
-        on: { click: (ev) => { ev.stopPropagation(); onClick(); renderNutritionScreen(); } },
-    }, srOnly(hidden));
-
-    // ── Per recipe (expandable) ──────────────────────────────
-    perRecipeEff.forEach(({ recipe, servings, nutrition, excluded, effTotals, effCost }) => {
-        const isRecipeExcluded  = nutritionRecipeExclusions.has(recipe.id);
-        const flaggedCount      = nutrition.missing + nutrition.uncomputable;
-        const sectionTotals     = scaleTotals(effTotals, servings);
-        const sectionCost       = effCost * servings;
-        const recipeHasCostData = nutrition.total > nutrition.costMissing;
-        const isExpanded        = nutritionExpanded.has(recipe.id);
-
-        const caret = h('span', { class: 'nutrition-caret', text: isExpanded ? '▾' : '▸' });
-        const header = h('div', { class: 'nutrition-recipe-header' },
-            caret,
-            h('span', { class: 'nutrition-recipe-name', text: servings > 1 ? `${recipe.name} ×${servings}` : recipe.name }),
-            h('div', { class: 'nutrition-serving-controls' },
-                headerButton('nutrition-serving-btn', '−', `Remove one serving of ${recipe.name}`, () => removeServing(recipe.id)),
-                h('span', { class: 'nutrition-serving-count', text: `×${servings}` }),
-                headerButton('nutrition-serving-btn', '+', `Add a serving of ${recipe.name}`, () => addServing(recipe.id)),
+    recipeRows.forEach(({ recipe, servings, totals }) => {
+        body.appendChild(h('tr', { class: 'nutrition-item-row', testid: `nutrition-row-${recipe.id}` },
+            h('th', { attrs: { scope: 'row' }, text: recipe.name }),
+            ...nutritionMetricCells(totals),
+        ));
+        body.appendChild(h('tr', { class: 'nutrition-controls-row' },
+            h('td', { colSpan: 5 },
+                h('div', { class: 'nutrition-serving-controls' },
+                    nutritionMinusOrTrash(isLowestScale(recipe, servings) ? 1 : servings, recipe.name, () => dropNutritionRecipe(recipe.id), () => {
+                        setNutritionServings(recipe.id, steppedScale(recipe, servings, -1));
+                        renderNutritionScreen();
+                    }, `nutrition-remove-${recipe.id}`),
+                    h('span', { class: 'nutrition-serving-count', text: `×${servings}`, testid: `nutrition-servings-${recipe.id}` }),
+                    (() => {
+                        const plus = nutritionControl('nutrition-serving-btn', '+', `Add a serving of ${recipe.name}`, () => {
+                            if (plus.getAttribute('aria-disabled') === 'true') return;
+                            setNutritionServings(recipe.id, steppedScale(recipe, servings, 1));
+                            renderNutritionScreen();
+                        }, `nutrition-add-${recipe.id}`);
+                        const allowed = recipeAllowedScales(recipe);
+                        setStepperDisabled(plus, allowed.length > 0 && servings >= allowed[allowed.length - 1]);
+                        return plus;
+                    })(),
+                ),
             ),
-            headerButton('nutrition-eaten-btn', isRecipeExcluded ? '○' : '✓',
-                isRecipeExcluded ? `Include ${recipe.name} in totals` : `Exclude ${recipe.name} from totals`,
-                () => {
-                    if (isRecipeExcluded) nutritionRecipeExclusions.delete(recipe.id);
-                    else nutritionRecipeExclusions.add(recipe.id);
-                }),
-            h('span', { class: 'nutrition-recipe-sub', text: totalsText(nutrition.covered, sectionTotals, recipeHasCostData, sectionCost) }),
-        );
-
-        const costNote = nutrition.costMissing > 0 ? ` · ⚠ ${nutrition.costMissing} missing price` : '';
-
-        // Per-ingredient breakdown
-        const list = h('div', { class: 'nutrition-ingredients' + (isExpanded ? '' : ' collapsed') },
-            ...nutrition.breakdown.map(({ ing, result, costResult }) => {
-                const isExcluded = excluded.has(ing);
-                const scaledIng  = { ...ing, quantity: (ing.quantity ?? 0) * servings };
-                const flagged    = !isExcluded && result.status !== 'ok';
-                const detail = isExcluded
-                    ? h('span', { class: 'nutrition-ingredient-value', text: '- excluded' })
-                    : result.status === 'ok'
-                        ? h('span', {
-                            class: 'nutrition-ingredient-value',
-                            text: formatTotals(scaleTotals(result.totals, servings)) +
-                                (costResult.status === 'ok' ? ` · $${(costResult.cost * servings).toFixed(2)}` : ''),
-                        })
-                        : result.status === 'missing'
-                            ? h('span', { class: 'nutrition-flag', text: '⚠ no nutrition data' })
-                            : h('span', { class: 'nutrition-flag', text: "⚠ can't compute", title: result.reason });
-                const product = selectedProduct(ing);
-                return h('div', { class: 'nutrition-ingredient-row' + (isExcluded ? ' nutrition-ingredient-excluded' : flagged ? ' flagged' : '') },
-                    h('button', {
-                        class: 'nutrition-ingredient-toggle', text: isExcluded ? '+' : '−',
-                        on: {
-                            click: () => {
-                                if (isExcluded) excluded.delete(ing); else excluded.add(ing);
-                                renderNutritionScreen();
-                            },
-                        },
-                    }, srOnly(isExcluded ? `Include ${ing.name} in totals` : `Exclude ${ing.name} from totals`)),
-                    h('span', { class: 'nutrition-ingredient-name', text: formatIngredient(/** @type {Ingredient} */ (scaledIng)) }),
-                    detail,
-                    !isExcluded && result.status === 'uncomputable' && h('div', { class: 'nutrition-flag-reason', text: result.reason }),
-                    !isExcluded && result.status === 'ok' && costResult.status !== 'ok' && h('div', {
-                        class: 'nutrition-cost-flag',
-                        text: costResult.status === 'missing'
-                            ? '⚠ no price data'
-                            : `⚠ cost can't compute - ${(/** @type {{ reason: string }} */ (costResult)).reason}`,
-                    }),
-                    !isExcluded && result.status === 'ok' && result.brand && h('div', {
-                        class: 'nutrition-provenance',
-                        text: `via ${result.brand}${product?.variant ? ` · ${product.variant}` : ''}`,
-                    }),
-                );
-            }),
-        );
-
-        header.addEventListener('click', (ev) => {
-            if ((/** @type {HTMLElement} */ (ev.target)).closest('.nutrition-serving-controls')) return;
-            if ((/** @type {HTMLElement} */ (ev.target)).closest('.nutrition-eaten-btn')) return;
-            const collapsed = list.classList.toggle('collapsed');
-            caret.textContent = collapsed ? '▸' : '▾';
-            if (collapsed) nutritionExpanded.delete(recipe.id);
-            else nutritionExpanded.add(recipe.id);
-        });
-
-        root.appendChild(h('div', { class: 'panel nutrition-recipe ' + (isRecipeExcluded ? 'nutrition-recipe-excluded' : 'nutrition-recipe-eaten') },
-            header,
-            h('div', {
-                class: 'nutrition-coverage' + (flaggedCount > 0 ? ' flagged' : ''),
-                text: (flaggedCount > 0 ? '⚠ ' : '') + coverageLabel(nutrition.covered, nutrition.total, flaggedCount) + costNote,
-            }),
-            list,
         ));
     });
 
-    // ── Recipe suggestions ────────────────────────────────────
-    const suggestions = buildRecipeSuggestions(grand);
-    if (suggestions.length > 0) {
-        root.appendChild(h('div', { class: 'panel nutrition-suggestions' },
-            h('div', { class: 'nutrition-suggestions-title', text: 'Suggested to fill your gap' }),
-            ...suggestions.map(({ recipe, score, totals }) => suggestionRow(recipe,
-                h('span', {
-                    class: 'suggestion-stats',
-                    text: `${Math.round(totals.calories)} cal · ${Math.round(totals.protein)}g protein · ${Math.round(score * 100)}% match`,
-                }),
-                `suggest-${recipe.id}`)),
+    foodRows.forEach(({ key, food, quantity, totals }) => {
+        body.appendChild(h('tr', { class: 'nutrition-item-row', testid: `nutrition-row-${key}` },
+            h('th', { attrs: { scope: 'row' }, text: food.name }),
+            ...nutritionMetricCells(totals),
         ));
-    }
+        body.appendChild(h('tr', { class: 'nutrition-controls-row' },
+            h('td', { colSpan: 5 },
+                h('div', { class: 'nutrition-serving-controls' },
+                    nutritionMinusOrTrash(quantity, food.name, () => setTrackerFoodQuantity(key, 0), () => {
+                        setTrackerFoodQuantity(key, stepTrackerQuantity(quantity, -1));
+                    }, `tracker-minus-${key}`),
+                    h('span', { class: 'nutrition-serving-count', text: `×${formatTrackerQty(quantity)}`, testid: `tracker-qty-${key}` }),
+                    nutritionControl('nutrition-serving-btn', '+', `Increase ${food.name}`, () => {
+                        setTrackerFoodQuantity(key, stepTrackerQuantity(quantity, 1));
+                    }, `tracker-plus-${key}`),
+                ),
+            ),
+        ));
+    });
+    table.appendChild(body);
+    root.appendChild(h('div', {
+        class: 'nutrition-table-wrap',
+        attrs: { tabindex: '0', role: 'region', 'aria-labelledby': 'nutrition-main-caption' },
+    }, table));
 
-    // ── Add more, without leaving this screen ──────────────────
-    root.append(
-        h('h2', { text: 'Add more', class: 'group-heading' }),
-        ...searchField('nutrition-recipe-search', 'Search recipes to add', 'Recipe name', nutritionAddRecipeQuery, (value) => {
-            nutritionAddRecipeQuery = value;
-            renderNutritionAddRecipeList();
+    const daily = { fat: 78, saturatedFat: 20, cholesterol: 300, sodium: 2300, carbs: 275, fiber: 28, protein: 50, sugar: 50 };
+    /** @param {number} value @param {string} unit @param {number} [dv] */
+    const metricLine = (value, unit, dv) => {
+        const amount = `${formatMacro(value)} ${unit}`;
+        return dv ? `${amount} · ${Math.round((value / dv) * 100)}% DV` : amount;
+    };
+    const advanced = h('details', { class: 'nutrition-advanced', testid: 'nutrition-advanced' },
+        h('summary', { text: 'Advanced metrics' }),
+        h('table', { class: 'nutrition-advanced-table', testid: 'nutrition-advanced-table' },
+            h('caption', { text: 'Expanded nutrition' }),
+            h('tbody', {},
+                h('tr', {}, h('th', { attrs: { scope: 'row' }, text: 'Fiber' }), h('td', { text: metricLine(grand.fiber, 'g', daily.fiber) })),
+                h('tr', {}, h('th', { attrs: { scope: 'row' }, text: 'Sugar' }), h('td', { text: metricLine(grand.sugar, 'g', daily.sugar) })),
+                h('tr', {}, h('th', { attrs: { scope: 'row' }, text: 'Sodium' }), h('td', { text: metricLine(grand.sodium, 'mg', daily.sodium) })),
+                h('tr', {}, h('th', { attrs: { scope: 'row' }, text: 'Saturated fat' }), h('td', { text: metricLine(grand.saturatedFat, 'g', daily.saturatedFat) })),
+                h('tr', {}, h('th', { attrs: { scope: 'row' }, text: 'Cholesterol' }), h('td', { text: metricLine(grand.cholesterol, 'mg', daily.cholesterol) })),
+                h('tr', {}, h('th', { attrs: { scope: 'row' }, text: 'Trans fat' }), h('td', { text: `${formatMacro(grand.transFat)} g` })),
+                h('tr', {}, h('th', { attrs: { scope: 'row' }, text: 'Protein % DV' }), h('td', { text: metricLine(grand.protein, 'g', daily.protein) })),
+                h('tr', {}, h('th', { attrs: { scope: 'row' }, text: 'Carbs % DV' }), h('td', { text: metricLine(grand.carbs, 'g', daily.carbs) })),
+                h('tr', {}, h('th', { attrs: { scope: 'row' }, text: 'Fat % DV' }), h('td', { text: metricLine(grand.fat, 'g', daily.fat) })),
+                ...MICRO_ROWS.flatMap(([label, key, unit]) => {
+                    const value = grand[/** @type {typeof MICRO_KEYS[number]} */ (key)] ?? 0;
+                    return value > 0 ? [h('tr', { testid: `nutrition-micro-${key}` }, h('th', { attrs: { scope: 'row' }, text: label }), h('td', { text: `${formatMacro(value)} ${unit}` }))] : [];
+                }),
+            ),
+        ),
+        hasCostData && h('p', { class: 'nutrition-cost-note', text: `Cost $${grandCost.toFixed(2)} · $${(grandCost * 30).toFixed(2)} / 30 days` }),
+        gTotal > 0 && h('p', {
+            class: 'nutrition-coverage' + (gFlagged > 0 ? ' flagged' : ''),
+            text: coverageLabel(gCovered, gTotal, gFlagged) + (gCostMissing > 0 && hasCostData ? ` · ${gCostMissing} missing price` : ''),
         }),
-        h('div', { id: 'nutrition-add-recipe-list' }),
     );
-    renderNutritionAddRecipeList();
 
-    appendAddIngredientButton(root);
-    root.appendChild(createStartOverButton());
+    recipeRows.forEach(({ recipe, servings, nutrition, excluded }) => {
+        const block = h('div', { class: 'nutrition-recipe', testid: `nutrition-recipe-${recipe.id}` },
+            h('h2', { text: recipe.name }),
+        );
+        nutrition.breakdown.forEach(({ ing, result, costResult }) => {
+            const isExcluded = excluded.has(ing);
+            const scaledIng = { ...ing, quantity: (ing.quantity ?? 0) * servings };
+            const flagged = !isExcluded && result.status !== 'ok';
+            const detail = isExcluded
+                ? h('span', { class: 'nutrition-ingredient-value', text: '- excluded' })
+                : result.status === 'ok'
+                    ? h('span', { class: 'nutrition-ingredient-value', text: formatTotals(scaleTotals(result.totals, servings)) })
+                    : result.status === 'missing'
+                        ? h('span', { class: 'nutrition-flag', text: '⚠ no nutrition data' })
+                        : h('span', { class: 'nutrition-flag', text: "⚠ can't compute", title: result.reason });
+            const product = selectedProduct(ing);
+            block.appendChild(h('div', { class: 'nutrition-ingredient-row' + (isExcluded ? ' nutrition-ingredient-excluded' : flagged ? ' flagged' : '') },
+                h('button', {
+                    class: isExcluded ? 'nutrition-ingredient-toggle' : 'nutrition-ingredient-toggle nutrition-trash-btn',
+                    ...(isExcluded ? { text: '+' } : {}),
+                    on: {
+                        click: () => {
+                            if (isExcluded) excluded.delete(ing); else excluded.add(ing);
+                            renderNutritionScreen();
+                        },
+                    },
+                }, isExcluded ? null : nutritionTrashIcon(), srOnly(isExcluded ? `Include ${ing.name} in totals` : `Exclude ${ing.name} from totals`)),
+                h('span', { class: 'nutrition-ingredient-name', text: formatIngredient(/** @type {Ingredient} */ (scaledIng)) }),
+                detail,
+                !isExcluded && result.status === 'uncomputable' && h('div', { class: 'nutrition-flag-reason', text: result.reason }),
+                !isExcluded && result.status === 'ok' && costResult.status !== 'ok' && h('div', {
+                    class: 'nutrition-cost-flag',
+                    text: costResult.status === 'missing' ? '⚠ no price data' : `⚠ cost can't compute - ${(/** @type {{ reason: string }} */ (costResult)).reason}`,
+                }),
+                !isExcluded && result.status === 'ok' && result.brand && h('div', {
+                    class: 'nutrition-provenance',
+                    text: `via ${result.brand}${product?.variant ? ` · ${product.variant}` : ''}`,
+                }),
+            ));
+        });
+        advanced.appendChild(block);
+    });
+
+    foodRows.forEach(({ food, quantity, totals }) => {
+        advanced.appendChild(h('p', {
+            class: 'nutrition-food-advanced',
+            text: `${food.name} ×${formatTrackerQty(quantity)} · ${formatTotals(totals)}`,
+        }));
+    });
+
+    advanced.open = nutritionAdvancedOpen;
+    advanced.addEventListener('toggle', () => { nutritionAdvancedOpen = advanced.open; });
+    root.appendChild(advanced);
+
+    root.append(
+        h('search', { class: 'nutrition-add' },
+            h('h2', { text: 'Add ingredient / recipe' }),
+            ...searchField('nutrition-recipe-search', 'Recipe or ingredient name', 'Recipe or ingredient', nutritionAddRecipeQuery, (value) => {
+                nutritionAddRecipeQuery = value;
+                renderNutritionAddList();
+            }),
+            h('div', { id: 'nutrition-add-recipe-list' }),
+        ),
+    );
+    renderNutritionAddList();
+    appendScreenBackButton(root);
 }
 
-/**
- * A recipe with an "+ Add" button that adds a serving and re-renders Nutrition.
- * @param {Recipe} recipe
- * @param {HTMLElement} [stats]
- * @param {string} [testid]
- * @returns {HTMLDivElement}
- */
-function suggestionRow(recipe, stats, testid) {
-    return h('div', { class: 'suggestion-row' },
-        h('div', { class: 'suggestion-info' }, h('span', { class: 'suggestion-name', text: recipe.name }), stats),
-        h('button', {
-            class: 'suggestion-add-btn', text: '+ Add', testid,
-            on: {
-                click: () => {
-                    addServing(recipe.id);
-                    renderNutritionScreen();
-                },
-            },
-        }, srOnly(recipe.name)),
-    );
-}
-
-function renderNutritionAddRecipeList() {
+function renderNutritionAddList() {
     const root = getElement('nutrition-add-recipe-list');
     clear(root);
+    const query = nutritionAddRecipeQuery.trim();
+    if (!query) {
+        root.appendChild(h('p', { class: 'empty', text: 'Type a recipe or ingredient name.' }));
+        return;
+    }
+    const recipes = getNutritionAddableRecipes(query).slice(0, 8);
+    const foods = filterTrackerMenu(trackerMenuGroups(), query, 'all').flatMap((/** @type {any} */ group) => group.items)
+        .filter((/** @type {any} */ item) => item.kind !== 'recipe')
+        .slice(0, 8);
+    const ingredients = getAdhocCatalog().filter(item => item.name.toLowerCase().includes(query.toLowerCase())).slice(0, 8);
 
-    const matched   = getNutritionAddableRecipes(nutritionAddRecipeQuery);
-    const MAX_SHOWN = 8;
-    const shown     = matched.slice(0, MAX_SHOWN);
-
-    root.append(...shown.map(recipe => suggestionRow(recipe)));
-    if (matched.length > shown.length) {
-        root.appendChild(h('div', { class: 'suggestion-more-hint', text: `+${matched.length - shown.length} more - refine your search` }));
-    } else if (matched.length === 0) {
-        root.appendChild(h('p', { class: 'empty', text: 'No matching recipes.' }));
+    recipes.forEach((recipe) => {
+        root.appendChild(h('div', { class: 'suggestion-row' },
+            h('div', { class: 'suggestion-info' }, h('span', { class: 'suggestion-name', text: recipe.name })),
+            h('button', {
+                class: 'suggestion-add-btn', text: '+ Add', testid: `nutrition-add-recipe-${recipe.id}`,
+                on: { click: () => { addServing(recipe.id); renderNutritionScreen(); } },
+            }, srOnly(recipe.name)),
+        ));
+    });
+    foods.forEach((/** @type {any} */ item) => {
+        const food = trackerFoods()[item.key];
+        if (!food) return;
+        root.appendChild(h('div', { class: 'suggestion-row' },
+            h('div', { class: 'suggestion-info' },
+                h('span', { class: 'suggestion-name', text: food.name }),
+                h('span', { class: 'suggestion-stats', text: `${Math.round(food.calories.value)} cal` }),
+            ),
+            h('button', {
+                class: 'suggestion-add-btn', text: '+ Add', testid: `tracker-add-${food.key}`,
+                on: { click: () => addTrackerFood(food.key) },
+            }, srOnly(food.name)),
+        ));
+    });
+    ingredients.forEach(({ key, name, sample }) => {
+        root.appendChild(h('div', { class: 'suggestion-row' },
+            h('div', { class: 'suggestion-info' }, h('span', { class: 'suggestion-name', text: name })),
+            h('button', {
+                class: 'suggestion-add-btn', text: '+ Add', testid: `nutrition-add-ingredient-${key}`,
+                on: {
+                    click: () => {
+                        const factory = /** @type {(q?: number, u?: Unit) => Ingredient} */ ((/** @type {any} */ (i))[key]);
+                        const recipe = createAdhocRecipe(factory(1, pickDefaultUnit(sample)));
+                        registerRecipe(recipe);
+                        addServing(recipe.id);
+                        renderNutritionScreen();
+                    },
+                },
+            }, srOnly(name)),
+        ));
+    });
+    if (!recipes.length && !foods.length && !ingredients.length) {
+        root.appendChild(h('p', { class: 'empty', text: 'No matching recipes or ingredients.' }));
     }
 }
 
@@ -2585,6 +3734,11 @@ function getAdhocCatalog() {
 
 function renderAddIngredientScreen() {
     const root = screen('Add an ingredient');
+    const leaveAddIngredient = () => {
+        resetAdhoc();
+        navigateTo(adhocReturnScreen);
+    };
+    prependScreenBackButton(root, leaveAddIngredient);
     root.append(
         h('p', { class: 'adhoc-sub', text: 'Pick an ingredient to add to your shopping list and nutrition totals.' }),
         ...searchField('ingredient-search', 'Search ingredients', 'Ingredient name', adhocSearchQuery, (value) => {
@@ -2593,13 +3747,10 @@ function renderAddIngredientScreen() {
         }),
         h('div', { id: 'adhoc-list' }),
         h('div', { id: 'adhoc-detail', class: 'adhoc-detail' }),
-        backButton('← Back', () => {
-            resetAdhoc();
-            navigateTo(adhocReturnScreen);
-        }),
     );
     renderAdhocList();
     renderAdhocDetail();
+    appendScreenBackButton(root, leaveAddIngredient);
 }
 
 function renderAdhocList() {
@@ -2668,44 +3819,627 @@ function renderAdhocDetail() {
 }
 
 // SCREEN: COOKING
+function cookingHasStarted() {
+    return cookingDone.size > 0 || cookingSkipped.size > 0 || cookingTimers.size > 0 ||
+        [...state.timers.keys()].some((id) => !!document.getElementById(`step-${id}`)?.closest('.cook-sections')) ||
+        state.ringingAlarms.size > 0;
+}
+
+let cookingElapsedActive = false;
+/** @type {(() => void)[]} */
+let cookTimeUpdaters = [];
+
+function syncCookElapsedStart() {
+    const started = typeof document !== 'undefined' && cookingHasStarted();
+    if (started && !cookingElapsedActive) state.cookingStartedAt = Date.now();
+    cookingElapsedActive = started;
+}
+
+/** @param {number} seconds */
+function formatElapsed(seconds) {
+    const secs = Math.max(0, seconds);
+    return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+}
+
+/** Fit Cook-mode recipe titles synchronously, before the browser paints. */
+function fitCookTitles() {
+    for (const el of document.querySelectorAll('#app.cook-screen .recipe-title-row > h2')) {
+        const title = /** @type {HTMLElement} */ (el);
+        if (!title.clientWidth) continue;
+        title.style.fontSize = '18px';
+        for (let size = 18; size > 14; size -= 0.5) {
+            const lineHeight = parseFloat(window.getComputedStyle(title).lineHeight);
+            if (title.getBoundingClientRect().height <= lineHeight * 2 + 1) break;
+            title.style.fontSize = `${size - 0.5}px`;
+        }
+    }
+}
+
+if (typeof window !== 'undefined') window.addEventListener('resize', fitCookTitles);
+
+const COOK_IDLE_MS = 30 * 60 * 1000;
+
+/** @type {[string, RegExp][]} */
+const TOOL_MATCHERS = [
+    ['measuring spoon', /\bmeasuring spoons?\b/i],
+    ['measuring cup', /\bmeasuring cups?\b/i],
+    ['cutting board', /\bcutting boards?\b/i],
+    ['baking sheet', /\b(?:baking sheets?|sheet pans?)\b/i],
+    ['mixing bowl', /\b(?:mixing bowls?|bowls?)\b/i],
+    ['strainer', /\b(?:strainers?|colanders?|fine-mesh strainer)\b/i],
+    ['blender', /\b(?:blenders?|bullet mixers?|nutribullet)\b/i],
+    ['skillet', /\b(?:skillets?|frying pans?|nuwave pans?|pans?)\b/i],
+    ['pot', /\b(?:saucepans?|pots?)\b/i],
+    ['thermometer', /\bthermometers?\b/i],
+    ['handheld electric mixer', /\bhandheld electric mixers?\b/i],
+    ['rubber spatula', /\brubber spatulas?\b/i],
+    ['spatula', /\bspatulas?\b/i],
+    ['grater', /\bgraters?\b/i],
+    ['peeler', /\bpeelers?\b/i],
+    ['ladle', /\bladles?\b/i],
+    ['whisk', /\bwhisks?\b/i],
+    ['tongs', /\btongs\b/i],
+    ['knife', /\b(?:knives|knife)\b/i],
+];
+
 /**
- * @param {number} seconds
+ * @param {string} name
  * @returns {string}
  */
-function formatElapsed(seconds) {
-    const m = Math.floor(seconds / 60);
-    const s = seconds % 60;
-    return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
+export function canonicalTool(name) {
+    const raw = String(name || '').trim().toLowerCase();
+    for (const [tool, pattern] of TOOL_MATCHERS) {
+        if (pattern.test(raw) || raw === tool) return tool;
+    }
+    return raw;
+}
+
+/**
+ * @param {Step} step
+ * @returns {string[]}
+ */
+export function matchStepTools(step) {
+    const found = new Set();
+    for (const tool of step.tools ?? []) found.add(canonicalTool(tool));
+    for (const eq of step.equipment ?? []) {
+        const tool = canonicalTool(eq);
+        if (TOOL_MATCHERS.some(([name]) => name === tool)) found.add(tool);
+    }
+    let text = step.text || '';
+    if (found.has('rubber spatula') || /\brubber spatulas?\b/i.test(text)) {
+        text = text.replace(/\brubber spatulas?\b/gi, '');
+        found.add('rubber spatula');
+    }
+    for (const [tool, pattern] of TOOL_MATCHERS) {
+        if (pattern.test(text)) found.add(tool);
+    }
+    return [...found];
+}
+
+/**
+ * @param {Step} step
+ * @returns {boolean}
+ */
+function isCookStepDone(step) {
+    if (cookingDone.has(step.id)) return true;
+    if (typeof document === 'undefined') return false;
+    const el = document.getElementById(`step-${step.id}`);
+    if (!el) return true;
+    return el.matches('.completed, .skipped, .ringing, .done-child');
+}
+
+/**
+ * @param {Step[]} steps
+ * @param {(step: Step) => boolean} [isDone]
+ * @param {Iterable<string>} [washed]
+ * @returns {string[]}
+ */
+export function safeToWashTools(steps, isDone = isCookStepDone, washed = []) {
+    const washedSet = washed instanceof Set ? washed : new Set(washed);
+    /** @type {Map<string, boolean>} */
+    const pending = new Map();
+    for (const step of steps) {
+        if (step.type === 'info') continue;
+        for (const tool of matchStepTools(step)) {
+            pending.set(tool, (pending.get(tool) ?? false) || !isDone(step));
+        }
+    }
+    return [...pending.entries()].filter(([tool, stillUsed]) => !stillUsed && !washedSet.has(tool)).map(([tool]) => tool);
+}
+
+/**
+ * @param {number} totalSeconds
+ * @returns {string}
+ */
+export function formatMmSs(totalSeconds) {
+    const s = Math.max(0, Math.round(totalSeconds));
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/**
+ * @param {Step} step
+ * @returns {boolean}
+ */
+function isCookStepBlocked(step) {
+    if (typeof document === 'undefined') return false;
+    return !!document.getElementById(`step-${step.id}`)?.classList.contains('step-locked');
+}
+
+/**
+ * @param {Step[]} steps
+ * @param {(step: Step) => boolean} [isDone]
+ * @param {(step: Step) => boolean} [isBlocked]
+ * @returns {{ kind: 'wash' | 'step', label: string, stepId?: number, tool?: string }[]}
+ */
+export function idleWaitActions(steps, isDone = isCookStepDone, isBlocked = isCookStepBlocked) {
+    /** @type {{ kind: 'wash' | 'step', label: string, stepId?: number, tool?: string }[]} */
+    const actions = [];
+    for (const tool of safeToWashTools(steps, isDone)) {
+        actions.push({ kind: 'wash', label: `Wash ${tool}`, tool });
+        if (actions.length >= 3) return actions;
+    }
+    for (const step of steps) {
+        if (step.type === 'info' || isDone(step) || isBlocked(step)) continue;
+        if (!(step.prep || step.type === 'instruction' || step.type === 'cleanup')) continue;
+        actions.push({ kind: 'step', label: scaledStepText(step), stepId: step.id });
+        if (actions.length >= 3) break;
+    }
+    return actions;
+}
+
+function wakeLockSupported() {
+    return typeof navigator !== 'undefined' && 'wakeLock' in navigator;
+}
+
+function cookSessionActive() {
+    return lastCookActivityAt > 0 && Date.now() - lastCookActivityAt < COOK_IDLE_MS;
+}
+function shouldHoldWakeLock() {
+    return state.timers.size > 0 || (state.screen === 'cooking' && cookSessionActive());
 }
 
 
-function renderCookingScreen() {
-    const root = screen('Cooking');
+function cookingPlanStepsFlat() {
+    return [...walkSteps(state.cookingPlanSteps)];
+}
 
+function hideFinishedCookSteps() {
+    for (const panel of document.querySelectorAll('#app .panel')) {
+        /** @type {HTMLElement} */ (panel).hidden = panel.matches('.completed, .skipped, .done-child');
+    }
+    for (const { step, panel } of cookSectionEntries) {
+        if (step.periodicStir?.role === 'timer' && step.periodicStir.index > 1 && !cookingTimers.has(step.id)) {
+            panel.hidden = true;
+        }
+    }
+    const undo = document.querySelector('[data-testid="cook-undo"]');
+    if (undo) /** @type {HTMLButtonElement} */ (undo).disabled = cookingUndo.length === 0;
+}
+
+/** @param {number} id @param {CookUndoDetail | null} [detail] */
+function rememberCookUndo(id, detail = null) {
+    if (!cookingUndo.length) cookingUndoDetails = [];
+    if (detail || !cookingUndo.includes(id)) {
+        while (cookingUndoDetails.length < cookingUndo.length) cookingUndoDetails.push(null);
+        cookingUndo.push(id);
+        cookingUndoDetails.push(detail);
+    }
+}
+
+/** @param {number} id */
+function removeCookUndo(id) {
+    cookingUndoDetails = cookingUndoDetails.filter((_, index) => cookingUndo[index] !== id);
+    cookingUndo = cookingUndo.filter((entry) => entry !== id);
+}
+
+function undoLastCookStep() {
+    const id = cookingUndo.pop();
+    const detail = cookingUndoDetails.pop();
+    if (id === undefined) return;
+    const interval = state.timers.get(id);
+    if (interval !== undefined) {
+        window.clearInterval(interval);
+        state.timers.delete(id);
+    }
+    if (state.ringingAlarms.has(id)) stopAlarm(id);
+    cookingDone.delete(id);
+    cookingSkipped.delete(id);
+    cookingTimers.delete(id);
+    if (detail?.kind === 'end' && detail.previous) {
+        const previous = detail.previous;
+        if (previous.status === 'paused' || (previous.status === 'running' && previous.endAt > Date.now())) {
+            cookingTimers.set(id, previous);
+        } else {
+            for (let index = cookingUndo.length - 1; index >= 0; index--) {
+                if (cookingUndo[index] !== id) continue;
+                if (cookingUndoDetails[index]?.kind === 'start') {
+                    cookingUndo.splice(index, 1);
+                    cookingUndoDetails.splice(index, 1);
+                }
+                break;
+            }
+        }
+    }
+    const undone = state.cookingPlanSteps.find((step) => step.id === id);
+    if (undone?.periodicStir?.role === 'timer') {
+        const group = periodicStirGroup(undone, state.cookingPlanSteps);
+        const leader = group[0];
+        if (leader && leader.id === id && !cookingTimers.has(id)) {
+            for (const member of group) {
+                if (member === leader) continue;
+                const timer = state.timers.get(member.id);
+                if (timer !== undefined) {
+                    window.clearInterval(timer);
+                    state.timers.delete(member.id);
+                }
+                if (state.ringingAlarms.has(member.id)) stopAlarm(member.id);
+                cookingTimers.delete(member.id);
+                cookingDone.delete(member.id);
+                cookingSkipped.delete(member.id);
+                removeCookUndo(member.id);
+                undoDependentCleanup(member.id);
+            }
+        }
+    }
+    if (detail?.kind === 'feedback') {
+        const all = readCookFeedback();
+        if (detail.previous) all[detail.key] = detail.previous;
+        else delete all[detail.key];
+        storageSet('recipe-cook-feedback', JSON.stringify(all));
+        partialCookFeedback.delete(id);
+    }
+    for (const step of state.cookingPlanSteps) {
+        if (step.children?.some((child) => child.id === id)) cookingDone.delete(step.id);
+    }
+    undoDependentCleanup(id);
+    releaseWakeLockIfIdle();
+    saveAppState();
+    renderCookingScreen();
+}
+
+/** @param {number} id */
+function undoDependentCleanup(id) {
+    const steps = state.cookingPlanSteps;
+    const removed = new Set([id]);
+    for (const step of steps) {
+        if (step.children?.some((child) => child.id === id)) removed.add(step.id);
+    }
+    let changed = true;
+    while (changed) {
+        changed = false;
+        for (const step of steps) {
+            if (removed.has(step.id)) continue;
+            const dependencies = [...(step.waitForIds ?? []), ...(step.startWhenIds ?? [])];
+            if (!dependencies.some((dependency) => removed.has(dependency))) continue;
+            if (isCookCleanup(step)) {
+                cookingDone.delete(step.id);
+                cookingSkipped.delete(step.id);
+                cookingTimers.delete(step.id);
+                removeCookUndo(step.id);
+                removed.add(step.id);
+                changed = true;
+            }
+        }
+    }
+}
+
+function refreshCookChrome() {
+    if (typeof document === 'undefined' || state.screen !== 'cooking') return;
+    hideFinishedCookSteps();
+    syncCookScaleControls();
+    syncCookElapsedStart();
+    const started = cookingElapsedActive;
+    cookTimeUpdaters.forEach((update) => update());
+    for (const note of document.querySelectorAll('#app.cook-screen .info-step')) {
+        /** @type {HTMLElement} */ (note).hidden = started;
+    }
+    arrangeCookSections();
+}
+
+/**
+ * True once this recipe has a completed, skipped, or running cook step or timer.
+ * @param {string} recipeId
+ * @returns {boolean}
+ */
+function recipeHasCookProgress(recipeId) {
+    for (const step of walkSteps(state.cookingPlanSteps)) {
+        if (step.recipeId !== recipeId) continue;
+        if (cookingDone.has(step.id) || cookingSkipped.has(step.id)) return true;
+        if (cookingTimers.has(step.id) || state.timers.has(step.id) || state.ringingAlarms.has(step.id)) return true;
+    }
+    return false;
+}
+
+/**
+ * Interactive scaler before cooking starts; a quiet ×N badge after that when scaled.
+ * @param {Recipe} recipe
+ * @returns {HTMLElement | null}
+ */
+function cookScaleControls(recipe) {
+    if (!recipe.scalable) return null;
+    const servings = getCookServings(recipe.id);
+    if (recipeHasCookProgress(recipe.id)) {
+        if (servings <= 1 && !(servings === 1 && recipeDefaultScale(recipe) > 1)) return null;
+        return h('span', {
+            class: 'cook-scale-badge',
+            text: `×${servings}`,
+            testid: `cook-servings-${recipe.id}`,
+        });
+    }
+    const allowed = recipeAllowedScales(recipe);
+    const removeCookRecipe = isLowestScale(recipe, servings);
+    const minus = removeCookRecipe
+        ? nutritionTrashControl(recipe.name, () => {
+            setCookScale(recipe.id, 0);
+            saveAppState();
+            if (getSelectedRecipes().length) renderCookingScreen();
+            else navigateTo('select');
+        }, `cook-remove-${recipe.id}`)
+        : h('button', {
+            class: 'nutrition-serving-btn', text: '−', testid: `cook-remove-${recipe.id}`,
+            on: { click: () => {
+                removeServing(recipe.id);
+                if (getServings(recipe.id)) renderCookingScreen();
+                else navigateTo('select');
+            } },
+        }, srOnly(`Remove one serving of ${recipe.name}`));
+    const plus = h('button', {
+        class: 'nutrition-serving-btn', text: '+', testid: `cook-add-${recipe.id}`,
+        on: { click: () => {
+            if (plus.getAttribute('aria-disabled') === 'true') return;
+            addServing(recipe.id);
+            renderCookingScreen();
+        } },
+    }, srOnly(`Add one serving of ${recipe.name}`));
+    setStepperDisabled(plus, allowed.length > 0 && servings >= allowed[allowed.length - 1]);
+    return h('div', { class: 'nutrition-serving-controls' },
+        minus,
+        h('span', { class: 'nutrition-serving-count', text: `×${servings}`, testid: `cook-servings-${recipe.id}` }),
+        plus,
+    );
+}
+
+function syncCookScaleControls() {
+    for (const row of document.querySelectorAll('.recipe-title-row[data-recipe-id]')) {
+        const recipeId = row.getAttribute('data-recipe-id');
+        const recipe = recipeId ? state.recipes.get(recipeId) : undefined;
+        if (!recipe?.scalable) continue;
+        const started = recipeHasCookProgress(recipe.id);
+        const servings = getCookServings(recipe.id);
+        const stepper = row.querySelector('.nutrition-serving-controls');
+        const badge = row.querySelector('.cook-scale-badge');
+        const stepperOk = !started && stepper && stepper.querySelector('.nutrition-serving-count')?.textContent === `×${servings}`;
+        const showStatic = servings > 1 || (servings === 1 && recipeDefaultScale(recipe) > 1);
+        const badgeOk = started && (!showStatic ? !stepper && !badge : badge?.textContent === `×${servings}` && !stepper);
+        if (stepperOk || badgeOk) continue;
+        stepper?.remove();
+        badge?.remove();
+        row.querySelector('.cook-scale-space')?.remove();
+        row.appendChild(cookScaleControls(recipe) ?? h('span', { class: 'cook-scale-space' }));
+    }
+}
+
+/** @type {{ step: Step, panel: HTMLElement }[]} */
+let cookSectionEntries = [];
+/** @type {Map<string, { section: HTMLElement, empty: HTMLElement, groups: Map<string, HTMLElement> }>} */
+let cookSections = new Map();
+
+const cookSectionExpanded = { future: false, completed: false };
+
+/** @param {'future' | 'completed'} key @param {HTMLElement} section */
+function syncCookSectionExpanded(key, section) {
+    const expanded = cookSectionExpanded[key];
+    section.classList.toggle('is-collapsed', !expanded);
+    section.querySelector('.cook-section-toggle')?.setAttribute('aria-expanded', String(expanded));
+}
+
+/** @param {'future' | 'completed'} key @param {string} title */
+function cookSectionToggle(key, title) {
+    const button = h('button', { class: 'cook-section-toggle', testid: `cook-toggle-${key}`, attrs: {
+        'aria-expanded': String(cookSectionExpanded[key]), 'aria-controls': `cook-section-${key}`,
+    } }, h('span', { class: 'cook-section-count', text: `${title} (0)` }), h('span', { class: 'cook-section-caret', attrs: { 'aria-hidden': 'true' } }));
+    button.addEventListener('click', () => {
+        cookSectionExpanded[key] = !cookSectionExpanded[key];
+        const section = button.closest('.cook-section');
+        if (section) syncCookSectionExpanded(key, /** @type {HTMLElement} */ (section));
+        saveAppState();
+    });
+    return h('h2', {}, button);
+}
+
+/** @param {HTMLElement} root @param {Recipe[]} recipes */
+function createCookSections(root, recipes) {
+    cookSections = new Map();
+    const wrapper = h('div', { class: 'cook-sections', testid: 'cook-sections' });
+    for (const [key, title, emptyText] of [
+        ['next', 'Next steps', 'No steps available right now.'],
+        ['timers', 'Timers', 'No active timers.'],
+        ['future', 'Future steps', 'No future steps.'],
+        ['completed', 'Completed', 'No completed steps.'],
+    ]) {
+        const empty = h('p', { class: 'cook-section-empty', text: emptyText });
+        const collapsible = key === 'future' || key === 'completed';
+        const section = h('section', { class: `cook-section cook-section-${key}${collapsible ? ' cook-collapsible' : ''}`, id: `cook-section-${key}`, testid: `cook-section-${key}`, attrs: { 'aria-label': title } },
+            collapsible ? cookSectionToggle(/** @type {'future' | 'completed'} */ (key), title) : h('h2', { text: title }));
+        if (collapsible) syncCookSectionExpanded(/** @type {'future' | 'completed'} */ (key), section);
+        if (key === 'timers') section.appendChild(h('p', { class: 'cook-timers-hint', testid: 'cook-timers-hint', text: 'Tap a timer 3× to skip' }));
+        section.appendChild(empty);
+        /** @type {Map<string, HTMLElement>} */
+        const groups = new Map();
+        for (const id of [...recipes.map((r) => r.id), '']) {
+            const recipe = recipes.find((r) => r.id === id);
+            const group = h('div', { class: 'cook-section-group' });
+            if (recipe && recipes.length > 1) group.appendChild(h('h3', { class: 'cook-section-recipe', text: recipe.name }));
+            groups.set(id, group);
+            section.appendChild(group);
+        }
+        if (collapsible) {
+            for (const type of ['click', 'keydown']) {
+                section.addEventListener(type, (ev) => {
+                    const event = /** @type {KeyboardEvent} */ (ev);
+                    if (/** @type {Element | null} */ (event.target)?.closest?.('.cook-section-toggle')) return;
+                    if (type === 'click' || event.key === 'Enter' || event.key === ' ') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                    }
+                }, true);
+            }
+        }
+        cookSections.set(key, { section, empty, groups });
+        wrapper.appendChild(section);
+    }
+    root.appendChild(wrapper);
+    arrangeCookSections();
+}
+
+function arrangeCookSections() {
+    if (!document.querySelector('.cook-sections')) return;
+    /** @type {Map<HTMLElement, HTMLElement[]>} */
+    const desired = new Map();
+    for (const { groups } of cookSections.values()) {
+        for (const group of groups.values()) {
+            desired.set(group, [...group.querySelectorAll('.cook-section-recipe')].map((e) => /** @type {HTMLElement} */ (e)));
+        }
+    }
+    for (const { step, panel } of cookSectionEntries) {
+        let key = 'next';
+        if (panel.matches('.timer, .ringing')) key = 'timers';
+        else if (!panel.matches('.completed, .skipped')) {
+            /** @param {number[] | undefined} ids @param {string} selector */
+            const blocked = (ids, selector) => (ids ?? []).some((id) => {
+                const dep = document.getElementById(`step-${id}`);
+                return dep && !dep.matches(selector);
+            });
+            if (blocked(step.waitForIds, '.completed, .skipped, .ringing') ||
+                blocked(step.startWhenIds, '.timer, .ringing, .completed, .skipped, .done-child')) key = 'future';
+            else if (panel.classList.contains('step-locked')) {
+                panel.classList.remove('step-locked');
+                [...panel.children].find((child) => child.classList.contains('waiting-pill'))?.remove();
+            }
+        }
+        const { groups } = /** @type {{ groups: Map<string, HTMLElement> }} */ (cookSections.get(key));
+        const group = /** @type {HTMLElement} */ (groups.get(step.recipeId ?? '') ?? groups.get(''));
+        /** @type {HTMLElement[]} */ (desired.get(group)).push(panel);
+        const future = key === 'future';
+        if (future) panel.setAttribute('aria-disabled', 'true');
+        else panel.removeAttribute('aria-disabled');
+        for (const control of panel.querySelectorAll('button, a, input, select, textarea')) {
+            if (future) control.setAttribute('tabindex', '-1');
+            else if (control.getAttribute('tabindex') === '-1') control.removeAttribute('tabindex');
+        }
+    }
+    for (const { empty, groups } of cookSections.values()) {
+        let count = 0;
+        for (const group of groups.values()) {
+            const nodes = /** @type {HTMLElement[]} */ (desired.get(group));
+            nodes.forEach((node, index) => {
+                if (group.children[index] !== node) group.insertBefore(node, group.children[index] ?? null);
+            });
+            const visible = nodes.filter((node) => !node.classList.contains('cook-section-recipe') && !node.hidden).length;
+            group.hidden = !visible;
+            count += visible;
+        }
+        empty.hidden = count !== 0;
+    }
+    const futureSection = /** @type {{ section: HTMLElement }} */ (cookSections.get('future')).section;
+    const futureCount = [...futureSection.querySelectorAll('.panel[id^="step-"]')]
+        .filter((panel) => !panel.classList.contains('container-step') && !/** @type {HTMLElement} */ (panel).hidden).length;
+    const completed = [];
+    for (const { step } of cookSectionEntries) {
+        for (const child of walkSteps([step])) {
+            const panel = document.getElementById(`step-${child.id}`);
+            if (!panel || child.children?.length || !panel.matches('.completed, .skipped, .done-child')) continue;
+            const text = panel.textContent || scaledStepText(child);
+            completed.push({ id: child.id, recipeId: child.recipeId ?? step.recipeId ?? '',
+                text: /^[✓⏭]/.test(text) ? text : `${panel.classList.contains('skipped') ? '⏭' : '✓'} ${text}` });
+        }
+    }
+    const completedSection = /** @type {{ section: HTMLElement, empty: HTMLElement, groups: Map<string, HTMLElement> }} */ (cookSections.get('completed'));
+    const signature = JSON.stringify(completed);
+    if (completedSection.section.getAttribute('data-completed') !== signature) {
+        completedSection.section.setAttribute('data-completed', signature);
+        for (const [id, group] of completedSection.groups) {
+            const items = completed.filter((item) => (completedSection.groups.has(item.recipeId) ? item.recipeId : '') === id);
+            group.replaceChildren(
+                ...[...group.children].filter((child) => child.classList.contains('cook-section-recipe')),
+                ...items.map((item) => h('div', { class: 'panel cook-completed-step', text: item.text,
+                    attrs: { 'aria-readonly': 'true', 'data-completed-step': String(item.id) } })));
+            group.hidden = items.length === 0;
+        }
+        completedSection.empty.hidden = completed.length !== 0;
+    }
+    for (const [key, text] of [['future', `Future steps (${futureCount})`], ['completed', `Completed (${completed.length})`]]) {
+        const label = cookSections.get(key)?.section.querySelector('.cook-section-count');
+        if (label && label.textContent !== text) label.textContent = text;
+    }
+    const next = /** @type {{ section: HTMLElement, empty: HTMLElement }} */ (cookSections.get('next'));
+    const done = cookSectionEntries.every(({ panel }) => panel.matches('.completed, .skipped'));
+    next.section.classList.toggle('cook-all-done', done);
+    const timers = /** @type {{ empty: HTMLElement }} */ (cookSections.get('timers')).empty;
+    next.empty.textContent = done ? 'All done' : timers.hidden ? 'Waiting on timer' : 'No steps available right now.';
+}
+
+/**
+ * @param {HTMLElement} panel
+ * @param {Step} step
+ */
+function fillStepBody(panel, step) {
+    panel.textContent = scaledStepText(step);
+    if (step.periodicStir?.role === 'timer' && step.periodicStir.index === 1) {
+        panel.textContent = step.periodicStir.label;
+    }
+    if (step.type === 'timer' && step.durationSeconds) {
+        const secs = step.periodicStir?.role === 'timer' && step.periodicStir.index === 1
+            ? step.periodicStir.totalSeconds : step.durationSeconds;
+        const hrs  = Math.floor(secs / 3600);
+        const mins = Math.floor((secs % 3600) / 60);
+        const rest = secs % 60;
+        const parts = [];
+        if (hrs) parts.push(`${hrs}h`);
+        if (mins) parts.push(`${mins}m`);
+        if (rest || parts.length === 0) parts.push(`${rest}s`);
+        panel.appendChild(h('span', { class: 'timer-duration-badge', text: parts.join(' ') }));
+    }
+}
+
+function renderCookingScreen() {
+    // Reattach active countdowns and alarms to the newly rendered panels.
+    for (const step of walkSteps(state.cookingPlanSteps)) {
+        const interval = state.timers.get(step.id);
+        if (interval !== undefined && cookingTimers.has(step.id)) {
+            window.clearInterval(interval);
+            state.timers.delete(step.id);
+        }
+    }
+    const root = screen('Cooking');
+    root.classList.add('cook-screen');
     if (state.cookingStartedAt === null) state.cookingStartedAt = Date.now();
 
     const selected = getSelectedRecipes().filter(r => !r.adhoc);
-    state.cookingPlanSteps = buildCookingPlan(selected);
+    const topBar = h('div', { class: 'cook-top-bar', testid: 'cook-top-bar' },
+        screenBackButton(() => goBack(), 'back-top', 'back-top'),
+        h('div', { class: 'cook-top-actions' },
+            h('button', {
+                class: 'cook-undo', text: 'Undo', testid: 'cook-undo',
+                attrs: cookingUndo.length ? {} : { disabled: '' },
+                on: { click: undoLastCookStep },
+            }),
+            createCookMoreMenu(selected),
+        ),
+    );
+    root.querySelector('h1')?.remove();
+    root.appendChild(topBar);
 
-    if (selected.length > 1) {
-        const totalSecs      = selected.reduce((s, r) => s + recipeCookSeconds(r), 0);
-        const hardcodedTotal = selected.reduce((s, r) => s + (r.estimatedMinutes ? r.estimatedMinutes * 60 : 0), 0);
-        root.appendChild(h('div', {
-            class: 'cook-time-banner',
-            text: hardcodedTotal > 0
-                ? `Total: ${formatCookTime(hardcodedTotal)} goal (${formatCookTime(totalSecs)} calculated)`
-                : `Total cook time: ${formatCookTime(totalSecs)}`,
-        }));
-    }
+    state.cookingPlanSteps = buildCookingPlan(selected);
+    beginCookWakeSession();
 
     /** @type {string | undefined} */
     let lastRecipeId;
     /** @type {(() => void)[]} */
     const badgeUpdaters = [];
+    cookSections = new Map();
+    cookSectionEntries = [];
 
-    // Every step renders in its natural recipe order, whether locked or not - a locked
-    // step just looks/behaves locked in place (see applyLock). Nothing ever moves once
-    // it's on screen, so unlocking never shifts the layout around it.
     for (let idx = 0; idx < state.cookingPlanSteps.length; idx++) {
         const step = state.cookingPlanSteps[idx];
         if (step.recipeId && step.recipeId !== lastRecipeId) {
@@ -2714,22 +4448,23 @@ function renderCookingScreen() {
             if (recipe) {
                 const badge = h('span', { class: 'cook-time-badge' });
 
-                const calculatedSecs = recipeCookSeconds(recipe);
-                const calculatedText = formatCookTime(calculatedSecs);
-                const hardcodedText  = recipe.estimatedMinutes ? `${recipe.estimatedMinutes} min` : null;
-
                 const updateBadge = () => {
-                    const secs = Math.floor((Date.now() - /** @type {number} */ (state.cookingStartedAt)) / 1000);
-                    const estimateDisplay = hardcodedText
-                        ? `estimated ${hardcodedText} (${calculatedText} calculated)`
-                        : `estimated ${calculatedText}`;
-                    badge.textContent = `${estimateDisplay} · actual ${formatElapsed(secs)}`;
+                    const minutes = recipe.estimatedMinutes ?? Math.ceil(recipeCookSeconds(recipe) / 60);
+                    let text = `~${minutes} min`;
+                    if (cookingElapsedActive) {
+                        const start = /** @type {number} */ (state.cookingStartedAt);
+                        const secs = Math.floor((Date.now() - start) / 1000);
+                        text += ` · ${formatElapsed(secs)} in · done ~${timerClock(start + minutes * 60000)}`;
+                    }
+                    if (badge.textContent !== text) badge.textContent = text;
                 };
                 updateBadge();
                 badgeUpdaters.push(updateBadge);
 
-                root.appendChild(h('div', { class: 'recipe-title-row' },
-                    h('h2', { text: recipe.name }), badge, createSoundTestPanel(), createCopyButton(recipe.id)));
+                root.appendChild(h('div', { class: 'recipe-title-row', attrs: { 'data-recipe-id': recipe.id } },
+                    h('h2', { text: recipe.name, title: recipe.name }),
+                    cookScaleControls(recipe)));
+                root.appendChild(badge);
             }
         }
 
@@ -2748,13 +4483,17 @@ function renderCookingScreen() {
             continue;
         }
 
-        root.appendChild(renderStep(step));
+        const panel = renderStep(step);
+        root.appendChild(panel);
+        cookSectionEntries.push({ step, panel });
     }
+    addCookFeedbackNotes(root);
+    createCookSections(root, selected);
 
-    // One ticker keeps every recipe's "actual" elapsed time current until no step is left.
     if (state.cookingElapsedInterval !== null) window.clearInterval(state.cookingElapsedInterval);
     state.cookingElapsedInterval = window.setInterval(() => {
-        if (!document.querySelector('#app .panel:not(.completed):not(.skipped)')) {
+        refreshCookChrome();
+        if (!document.querySelector('#app .panel:not(.completed):not(.skipped):not(.done-child)')) {
             window.clearInterval(state.cookingElapsedInterval ?? undefined);
             state.cookingElapsedInterval = null;
             return;
@@ -2762,7 +4501,18 @@ function renderCookingScreen() {
         badgeUpdaters.forEach(update => update());
     }, 1000);
 
-    root.appendChild(createStartOverButton());
+    restoreCookingProgress();
+    restoreCookingTimers();
+    cookTimeUpdaters = badgeUpdaters;
+    refreshCookChrome();
+    fitCookTitles();
+    root.appendChild(h('div', { class: 'cook-bottom-bar', testid: 'cook-bottom-bar' },
+        screenBackButton(() => goBack(), 'back-bottom'),
+        ...selected.map((recipe) => h('button', {
+            class: 'cook-log-btn', testid: `log-recipe-${recipe.id}`, text: 'Log this recipe',
+            on: { click: (ev) => { ev.stopPropagation(); logRecipeToTracker(recipe.id); } },
+        })),
+    ));
 }
 
 /**
@@ -2778,7 +4528,7 @@ function notesBox(kind, steps, inline = false) {
     const body = h('div', { class: `${prefix}-body` });
     steps.forEach(step => {
         const line = inline ? body : body.appendChild(h('div', { class: kind === 'info' ? 'info-step-note' : 'prep-info-line' }));
-        line.append(step.text);
+        line.append(scaledStepText(step));
         if (kind === 'info' && step.linkRecipeId) {
             line.appendChild(h('a', {
                 class: 'info-step-link', href: getRecipeURL(step.linkRecipeId),
@@ -2796,6 +4546,117 @@ function notesBox(kind, steps, inline = false) {
 }
 
 // STEP LOCKING
+/** @returns {Record<string, CookFeedback>} */
+function readCookFeedback() {
+    try {
+        const data = JSON.parse(storageGet('recipe-cook-feedback') || '{}');
+        return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+    } catch {
+        return {};
+    }
+}
+
+/** @param {Step} step */
+function cookFeedbackKey(step) {
+    const id = step.recipeId ?? '';
+    return `${id}:${getCookServings(id) || 1}${step.feedbackIndex ? `:check-${step.feedbackIndex}` : ''}`;
+}
+
+/** @param {unknown} value @returns {value is CookFeedback} */
+function validCookFeedback(value) {
+    if (!value || typeof value !== 'object') return false;
+    const v = /** @type {CookFeedback} */ (value);
+    return Array.isArray(v.answers) && v.answers.length > 0 &&
+        v.answers.every((a) => a && typeof a.id === 'string' && typeof a.answer === 'string' && typeof a.summary === 'string') &&
+        typeof v.date === 'string';
+}
+
+/** @param {CookFeedback} feedback */
+function cookFeedbackSummary(feedback) {
+    return feedback.answers.map((a) => a.summary).join(', ');
+}
+
+/** @type {Map<number, Record<string, string>>} */
+const partialCookFeedback = new Map();
+
+/** @param {HTMLElement} panel @param {Step} step @param {() => void} [onDone] */
+function renderCookFeedback(panel, step, onDone) {
+    panel.textContent = '';
+    panel.classList.add('cook-feedback');
+    const partial = partialCookFeedback.get(step.id) ?? {};
+    partialCookFeedback.set(step.id, partial);
+    const questions = step.estimateQuestions ?? [];
+    panel.appendChild(h('div', { class: 'cook-feedback-title', text: step.text }));
+    for (const question of questions) {
+        const row = h('div', { class: 'cook-feedback-options', attrs: { role: 'group', 'aria-label': question.question } });
+        for (const option of question.options) {
+            const button = h('button', { class: 'cook-feedback-option', text: option,
+                attrs: { type: 'button', 'aria-pressed': String(partial[question.id] === option) } });
+            button.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                if (panel.matches('.step-locked, .completed') || panel.closest('.cook-section-future')) return;
+                partial[question.id] = option;
+                for (const b of row.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b === button));
+                if (!questions.every((q) => partial[q.id])) return;
+                const key = cookFeedbackKey(step);
+                const all = readCookFeedback();
+                const previous = validCookFeedback(all[key]) ? all[key] : null;
+                const answers = questions.map((q) => {
+                    const answer = partial[q.id];
+                    const name = q.name.toLowerCase();
+                    const summary = q.kind === 'timer' ? answer.toLowerCase()
+                        : answer === 'None' ? `no leftover ${name}` : `${answer.toLowerCase()} of leftover ${name}`;
+                    return { id: q.id, answer, summary };
+                });
+                const feedback = { answers, date: new Date().toISOString() };
+                all[key] = feedback;
+                storageSet('recipe-cook-feedback', JSON.stringify(all));
+                partialCookFeedback.delete(step.id);
+                panel.classList.add('completed', 'done-child');
+                panel.textContent = `✓ Check: ${cookFeedbackSummary(feedback)}`;
+                cookingDone.add(step.id);
+                rememberCookUndo(step.id, { kind: 'feedback', key, previous });
+                saveAppState();
+                refreshCookChrome();
+                onDone?.();
+            });
+            row.appendChild(button);
+        }
+        panel.appendChild(h('div', { class: 'cook-feedback-group' }, h('div', { text: question.question }), row));
+    }
+}
+
+/** @param {HTMLElement} root */
+function addCookFeedbackNotes(root) {
+    const seen = new Set();
+    for (const step of state.cookingPlanSteps) {
+        if (step.type !== 'feedback' || !step.recipeId || seen.has(step.recipeId)) continue;
+        seen.add(step.recipeId);
+        const feedback = readCookFeedback()[cookFeedbackKey(step)];
+        if (!validCookFeedback(feedback)) continue;
+        const title = [...root.querySelectorAll('.recipe-title-row')].find((e) => e.getAttribute('data-recipe-id') === step.recipeId);
+        if (!title) continue;
+        /** @type {Element | null} */
+        let sibling = title.nextElementSibling;
+        /** @type {HTMLElement | null} */
+        let notes = null;
+        while (sibling && !sibling.matches('.recipe-title-row, .cook-sections')) {
+            if (sibling.matches('.info-step')) { notes = /** @type {HTMLElement} */ (sibling); break; }
+            sibling = sibling.nextElementSibling;
+        }
+        if (!notes) {
+            const newNotes = h('details', { class: 'panel info-step' },
+                h('summary', { class: 'info-step-header' }, h('span', { class: 'info-step-caret' }), h('span', { class: 'info-step-label', text: 'Notes' })));
+            notes = newNotes;
+            title.nextElementSibling?.after(newNotes);
+        }
+        const date = new Date(feedback.date);
+        const label = `Last time: ${cookFeedbackSummary(feedback)}`;
+        notes.querySelector('summary')?.appendChild(h('span', { class: 'cook-feedback-last', testid: 'cook-feedback-last',
+            text: label, attrs: { title: Number.isNaN(date.getTime()) ? label : `${label} (${date.toLocaleDateString()})` } }));
+    }
+}
+
 /**
  * @param {HTMLElement} panel
  * @param {Step} step
@@ -2844,18 +4705,135 @@ function applyLock(panel, step) {
 }
 
 // STEP RENDERING
+/** @param {Step} step */
+function scaledStepText(step) {
+    let text = baseScaledStepText(step);
+    const recipe = step.recipeId ? state.recipes.get(step.recipeId) : undefined;
+    const servings = step.recipeId ? getCookServings(step.recipeId) : 1;
+    for (const ing of step.ingredients ?? []) {
+        if (!ing.estimate) continue;
+        const displayed = recipe && !recipeHasExplicitScales(recipe) && servings > 1
+            ? formatIngredient(/** @type {Ingredient} */ ({ ...ing, quantity: ing.quantity * servings }))
+            : formatIngredient(ing);
+        text = text.replace(displayed, `~${displayed}`);
+    }
+    if (step.estimate) text += ' (est.)';
+    return text;
+}
+
+/** @param {Step} step @returns {string} */
+function baseScaledStepText(step) {
+    const recipe = step.recipeId ? state.recipes.get(step.recipeId) : undefined;
+    if (recipe && recipeHasExplicitScales(recipe)) return step.text;
+    const servings = step.recipeId ? getCookServings(step.recipeId) : 1;
+    if (!(servings > 1) || !step.ingredients?.length) return step.text;
+    let text = step.text;
+    for (const ing of step.ingredients) {
+        const from = formatIngredient(ing);
+        const to = formatIngredient(/** @type {Ingredient} */ ({ ...ing, quantity: (ing.quantity ?? 0) * servings }));
+        if (from && from !== to) text = text.split(from).join(to);
+    }
+    return text;
+}
+
+function restoreCookingProgress() {
+    const steps = new Map(cookingPlanStepsFlat().map((step) => [step.id, step]));
+    for (const id of cookingDone) {
+        const panel = document.getElementById(`step-${id}`);
+        const step = steps.get(id);
+        if (!panel || !step) continue;
+        panel.classList.remove('step-locked');
+        if (step.type === 'timer' || step.type === 'gate') {
+            panel.classList.add(cookingSkipped.has(id) ? 'skipped' : 'completed');
+            panel.textContent = cookingSkipped.has(id)
+                ? `⏭ ${scaledStepText(step)} - skipped`
+                : `✓ ${scaledStepText(step)} - completed`;
+        } else if (step.children?.length) {
+            panel.classList.add('completed');
+        } else if (step.type === 'feedback') {
+            panel.classList.add('completed', 'done-child');
+            const feedback = readCookFeedback()[cookFeedbackKey(step)];
+            panel.textContent = validCookFeedback(feedback) ? `✓ Check: ${cookFeedbackSummary(feedback)}` : '✓ Check completed';
+        } else {
+            panel.classList.add('completed', 'done-child');
+        }
+    }
+}
+
+function restoreCookingTimers() {
+    const steps = new Map(cookingPlanStepsFlat().map((step) => [step.id, step]));
+    const now = Date.now();
+    for (const [id, record] of cookingTimers) {
+        if (cookingDone.has(id) || state.timers.has(id)) continue;
+        const panel = document.getElementById(`step-${id}`);
+        const step = steps.get(id);
+        if (!panel || !step) continue;
+        const onDone = cookStepCallbacks.get(id);
+        if (record.status !== 'completed') {
+            panel.classList.remove('step-locked');
+            panel.querySelector(':scope > .waiting-pill')?.remove();
+        }
+        const alarm = activeAlarms.get(id);
+        if (alarm && alarm.panel !== panel) {
+            alarm.panel.classList.remove('ringing');
+            const oldPanel = alarm.panel;
+            panel.classList.add('ringing');
+            panel.classList.remove('step-locked');
+            panel.replaceChildren(...oldPanel.childNodes);
+            alarm.panel = panel;
+            alarm.onAcknowledge = alarm.gateRetry
+                ? () => renderGateQuestion(step, panel, onDone)
+                : () => completeTimer(step, panel, onDone, alarm.dueAt);
+            continue;
+        }
+        const restored = cookingTimerRestore(record, now);
+        if (restored.action === 'complete') {
+            completeTimer(step, panel, onDone, restored.dueAt);
+            continue;
+        }
+        if (restored.action === 'paused') {
+            showPausedTimer(step, panel, restored.remainingMs);
+            continue;
+        }
+        if (restored.action === 'resume') {
+            resumeCountdown(step, panel, restored.endAt, restored.gateRetry, onDone);
+        }
+    }
+}
+
+/**
+ * @param {Step} step
+ * @param {HTMLElement} panel
+ * @param {number} remainingMs
+ */
+function showPausedTimer(step, panel, remainingMs) {
+    const remaining = Math.max(0, Math.round(remainingMs / 1000));
+    panel.classList.add('timer');
+    const startedAt = timerStartTime(step, Date.now() + remainingMs);
+    const card = renderTimerCard(panel, startedAt, null, `${scaledStepText(step)} - paused - tap to resume`);
+    card.left.textContent = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}`;
+    refreshCookChrome();
+}
+
 /**
  * @param {Step} step
  * @param {() => void} [onDone]
  * @returns {HTMLElement}
  */
+
+/** @type {Map<number, () => void>} */
+const cookStepCallbacks = new Map();
+
+/** @param {Step} step @param {() => void} [onDone] @returns {HTMLElement} */
 function renderStep(step, onDone) {
     const panel = h('div', { class: 'panel', id: `step-${step.id}` });
+    if (onDone) cookStepCallbacks.set(step.id, onDone);
+    else cookStepCallbacks.delete(step.id);
 
     if (step.children && step.children.length > 0) {
         panel.classList.add('container-step');
         const childWrap = h('div', { class: 'container-children' });
-        panel.append(h('div', { class: 'container-header', text: step.text }), childWrap);
+        panel.append(h('div', { class: 'container-header', text: scaledStepText(step) }), childWrap);
 
         const checkDone = () => {
             // A child is "done" when it's been tapped (done-child) or, for a timer/gate
@@ -2864,7 +4842,13 @@ function renderStep(step, onDone) {
             const remaining = childWrap.querySelectorAll(
                 '.panel:not(.done-child):not(.completed):not(.skipped):not(.ringing)'
             ).length;
-            if (remaining === 0) { panel.remove(); onDone?.(); }
+            if (remaining === 0) {
+                panel.classList.add('completed');
+                cookingDone.add(step.id);
+                saveAppState();
+                refreshCookChrome();
+                onDone?.();
+            } else panel.classList.remove('completed');
         };
 
         step.children.forEach((child) => {
@@ -2877,19 +4861,7 @@ function renderStep(step, onDone) {
         return panel;
     }
 
-    panel.textContent = step.text;
-
-    if (step.type === 'timer' && step.durationSeconds) {
-        const secs = step.durationSeconds;
-        const hrs  = Math.floor(secs / 3600);
-        const mins = Math.floor((secs % 3600) / 60);
-        const rest = secs % 60;
-        const parts = [];
-        if (hrs) parts.push(`${hrs}h`);
-        if (mins) parts.push(`${mins}m`);
-        if (rest || parts.length === 0) parts.push(`${rest}s`);
-        panel.appendChild(h('span', { class: 'timer-duration-badge', text: parts.join(' ') }));
-    }
+    fillStepBody(panel, step);
 
     if (step.type === 'timer') {
         onTimerTaps(panel, step, () => startTimer(step, panel, onDone), () => skipTimer(step, panel, onDone));
@@ -2898,10 +4870,20 @@ function renderStep(step, onDone) {
     }
 
     if (step.type === 'gate') {
-        // No countdown yet means it is waiting for a Yes/No answer, so a plain tap does nothing.
-        onTimerTaps(panel, step, () => {}, () => skipGateRetryTimer(step, panel, onDone));
+        onTimerTaps(panel, step, () => {
+            const saved = cookingTimers.get(step.id);
+            if (saved?.status === 'paused' && saved.remainingMs > 0) {
+                resumeCountdown(step, panel, Date.now() + saved.remainingMs, true, onDone);
+            }
+        }, () => skipGateRetryTimer(step, panel, onDone));
         applyLock(panel, step);
         renderGateQuestion(step, panel, onDone);
+        return panel;
+    }
+
+    if (step.type === 'feedback') {
+        renderCookFeedback(panel, step, onDone);
+        applyLock(panel, step);
         return panel;
     }
 
@@ -2913,8 +4895,26 @@ function renderStep(step, onDone) {
 
     panel.addEventListener('click', () => {
         if (panel.classList.contains('step-locked')) return;
-        panel.classList.add('done-child');
-        panel.remove();
+        if (panel.classList.contains('completed')) {
+            panel.classList.remove('completed', 'done-child');
+            cookingDone.delete(step.id);
+            removeCookUndo(step.id);
+            const parent = panel.closest('.container-step');
+            if (parent) {
+                parent.classList.remove('completed');
+                const parentId = Number(parent.id.replace('step-', ''));
+                if (parentId) cookingDone.delete(parentId);
+            }
+            undoDependentCleanup(step.id);
+            saveAppState();
+            renderCookingScreen();
+            return;
+        }
+        panel.classList.add('completed', 'done-child');
+        cookingDone.add(step.id);
+        rememberCookUndo(step.id);
+        saveAppState();
+        refreshCookChrome();
         onDone?.();
     });
 
@@ -2932,6 +4932,7 @@ function renderStep(step, onDone) {
  * @param {number} [dueAt]
  */
 function completeTimer(step, panel, onDone, dueAt) {
+    const previous = cookingTimers.get(step.id);
     panel.classList.remove('timer');
     panel.classList.add('completed');
     const completedAtMs = Date.now();
@@ -2941,7 +4942,16 @@ function completeTimer(step, panel, onDone, dueAt) {
     const overdueSuffix = dueAt !== undefined
         ? ` (up at ${formatClockTime(dueAt)} - overdue by ${formatOverdueDuration(Math.max(0, Math.round((completedAtMs - dueAt) / 1000)))})`
         : '';
-    panel.textContent = `✓ ${step.text} - completed at ${completedAt}${overdueSuffix}${checkedSuffix}`;
+    panel.textContent = `✓ ${scaledStepText(step)} - completed at ${completedAt}${overdueSuffix}${checkedSuffix}`;
+    cookingDone.add(step.id);
+    if ((step.type === 'timer' || step.type === 'gate') && !panel.classList.contains('sound-check-btn')) {
+        if (previous?.status !== 'completed') rememberCookUndo(step.id, { kind: 'end', previous });
+    } else if (!panel.classList.contains('sound-check-btn')) {
+        rememberCookUndo(step.id);
+    }
+    cookingTimers.set(step.id, { status: 'completed' });
+    saveAppState();
+    refreshCookChrome();
     onDone?.();
 }
 
@@ -2975,6 +4985,7 @@ function stopCountdown(step, panel) {
     const intervalId = state.timers.get(step.id);
     if (intervalId !== undefined) { window.clearInterval(intervalId); state.timers.delete(step.id); }
     releaseWakeLockIfIdle();
+    if (state.screen === 'cooking' && state.timers.size === 0) scheduleCookIdleRelease();
     panel.classList.remove('timer');
 }
 
@@ -2984,44 +4995,112 @@ function stopCountdown(step, panel) {
  * @param {() => void} [onDone]
  */
 function skipTimer(step, panel, onDone) {
+    const previous = cookingTimers.get(step.id);
     stopCountdown(step, panel);
     panel.classList.add('skipped');
-    panel.textContent = `⏭ ${step.text} - skipped at ${formatClockTime(Date.now())}`;
+    panel.textContent = `⏭ ${scaledStepText(step)} - skipped at ${formatClockTime(Date.now())}`;
+    cookingDone.add(step.id);
+    cookingSkipped.add(step.id);
+    rememberCookUndo(step.id, { kind: 'end', previous });
+    cookingTimers.set(step.id, { status: 'completed' });
+    saveAppState();
+    refreshCookChrome();
     onDone?.();
 }
 
-// START OVER
-/** @returns {HTMLButtonElement} */
-function createStartOverButton() {
-    return backButton('↩ Start Over', () => {
-        state.timers.forEach((id) => window.clearInterval(id));
-        state.timers.clear();
-        releaseWakeLockIfIdle();
-        state.ringingAlarms.forEach((id) => window.clearInterval(id));
-        state.ringingAlarms.clear();
-        activeAlarms.clear();
-        continuousRingSteps.clear();
-        audio.loop = false;
-        audio.pause();
-        audio.currentTime = 0;
-        state.gateRunCounts.clear();
-        state.selectedRecipeIds = [];
-        state.cookingPlanSteps  = [];
-        state.searchQuery       = '';
-        state.cookingStartedAt  = null;
-        state.audioUnlocked     = false;
-        nutritionExclusions.clear();
-        nutritionRecipeExclusions.clear();
-        nutritionExpanded.clear();
-        for (const [id, recipe] of state.recipes) {
-            if (recipe.adhoc) state.recipes.delete(id);
+function saveAppState() {
+    if (state.screen === 'cooking') syncCookElapsedStart();
+    storageSet(APP_STATE_KEY, JSON.stringify({
+        selectedRecipeIds: state.selectedRecipeIds,
+        nutritionServings: state.nutritionServings,
+        screen: state.screen,
+        cookingDone: [...cookingDone],
+        cookingSkipped: [...cookingSkipped],
+        cookingUndo: [...cookingUndo],
+        cookSectionExpanded: { ...cookSectionExpanded },
+        cookingUndoDetails: cookingUndo.map((_, index) => cookingUndoDetails[index] ?? null),
+        cookingStartedAt: state.cookingStartedAt,
+        cookingTimers: Object.fromEntries(cookingTimers),
+        randomStepRolls: { ...randomStepRolls },
+    }));
+}
+
+function loadAppState() {
+    const raw = storageGet(APP_STATE_KEY);
+    if (!raw) return;
+    try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.selectedRecipeIds)) {
+            state.selectedRecipeIds = expandSelectedIds(parsed.selectedRecipeIds);
         }
-        if (state.cookingElapsedInterval !== null) {
-            window.clearInterval(state.cookingElapsedInterval);
-            state.cookingElapsedInterval = null;
+        if (parsed.nutritionServings && typeof parsed.nutritionServings === 'object') {
+            state.nutritionServings = {};
+            for (const [id, value] of Object.entries(parsed.nutritionServings)) {
+                const resolved = resolveRecipeRef(id).id;
+                if (state.recipes.has(resolved) && Number.isFinite(value) && value > 0) {
+                    state.nutritionServings[resolved] = Math.max(1, Math.round(Number(value)));
+                }
+            }
         }
-        navigateTo('select');
-    });
+        if (Array.isArray(parsed.cookingDone)) parsed.cookingDone.forEach(/** @param {number} id */ (id) => cookingDone.add(id));
+        if (Array.isArray(parsed.cookingSkipped)) parsed.cookingSkipped.forEach(/** @param {number} id */ (id) => cookingSkipped.add(id));
+        cookingUndo = Array.isArray(parsed.cookingUndo) ? parsed.cookingUndo.map(Number).filter(Number.isFinite) : [...cookingDone];
+        cookingUndoDetails = cookingUndo.map((_, index) => {
+            const detail = Array.isArray(parsed.cookingUndoDetails) ? parsed.cookingUndoDetails[index] : null;
+            if (detail?.kind === 'start') return { kind: 'start' };
+            if (detail?.kind === 'feedback' && typeof detail.key === 'string') {
+                return { kind: 'feedback', key: detail.key, previous: validCookFeedback(detail.previous) ? detail.previous : null };
+            }
+            if (detail?.kind === 'end') {
+                const previous = normalizeCookingTimers({ 0: detail.previous })['0'];
+                return previous ? { kind: 'end', previous } : { kind: 'end' };
+            }
+            return null;
+        });
+        cookingTimers.clear();
+        for (const [id, record] of Object.entries(normalizeCookingTimers(parsed.cookingTimers))) {
+            cookingTimers.set(Number(id), record);
+        }
+        cookSectionExpanded.future = parsed.cookSectionExpanded?.future === true;
+        cookSectionExpanded.completed = parsed.cookSectionExpanded?.completed === true;
+        if (Number.isFinite(parsed.cookingStartedAt)) state.cookingStartedAt = parsed.cookingStartedAt;
+        if (parsed.randomStepRolls && typeof parsed.randomStepRolls === 'object') {
+            randomStepRolls = {};
+            for (const [id, included] of Object.entries(parsed.randomStepRolls)) {
+                if (typeof included === 'boolean') randomStepRolls[id] = included;
+            }
+        }
+        if (!Array.isArray(parsed.cookingUndoDetails)) {
+            // Older sessions did not record starting a timer as an undoable action.
+            for (const [id, record] of cookingTimers) {
+                if (record.status !== 'completed') rememberCookUndo(id, { kind: 'start' });
+            }
+        }
+        cookingElapsedActive = cookingDone.size > 0 || cookingSkipped.size > 0 || cookingTimers.size > 0;
+        if (['select', 'shopping', 'cooking', 'nutrition', 'add-ingredient', 'prep', 'plan'].includes(parsed.screen)) {
+            state.screen = parsed.screen;
+        }
+    } catch {
+        // Ignore a corrupt saved session.
+    }
+}
+
+function goBack() {
+    navigateTo('select', { push: false });
+}
+
+function clearRecipeSelection() {
+    resetCookSectionExpansion();
+    state.selectedRecipeIds = [];
+    state.nutritionServings = {};
+    cookingDone.clear();
+    cookingSkipped.clear();
+    cookingUndo = [];
+    cookingTimers.clear();
+    state.cookingStartedAt = null;
+    randomStepRolls = {};
+    saveAppState();
+    render();
 }
 
 // NAVIGATION
@@ -3036,45 +5115,173 @@ const SCREEN_TITLES = {
     plan: 'Day planner | Recipes',
 };
 
+const RECIPE_SCREENS = /** @type {Screen[]} */ (['select', 'shopping', 'cooking', 'nutrition', 'add-ingredient', 'prep', 'plan']);
+function screenFromLocation() {
+    if (typeof location === 'undefined') return null;
+    const hash = location.hash;
+    if (hash === '#nutrition' || hash === '#tracker' || hash === '#custom') return 'nutrition';
+    const name = /** @type {Screen} */ (hash.slice(1));
+    if (RECIPE_SCREENS.includes(name)) return name;
+    const params = new URLSearchParams(location.search);
+    const recipeId = params.get('recipe');
+    if (recipeId && state.recipes.has(resolveRecipeRef(recipeId).id)) return 'cooking';
+    return params.has('items') ? 'nutrition' : null;
+}
+
+/** @param {Screen} screen @returns {Screen} */
+function resolveScreen(screen) {
+    if (!RECIPE_SCREENS.includes(screen)) return 'select';
+    if (/^(shopping|cooking|prep|plan)$/.test(screen) && !state.selectedRecipeIds.length) return 'select';
+    if (screen === 'cooking' && !getSelectedRecipes().some((recipe) => !recipe.adhoc)) return 'select';
+    return screen;
+}
+
 /** @param {Screen} screen */
-function navigateTo(screen) {
+function urlForScreen(screen) {
+    const params = new URLSearchParams(location.search);
+    if (screen !== 'cooking') {
+        params.delete('recipe');
+        params.delete('servings');
+    } else {
+        const cookingId = [...new Set(state.selectedRecipeIds)][0];
+        const servings = cookingId ? getCookServings(cookingId) : 0;
+        if (cookingId && state.selectedRecipeIds.every((id) => id === cookingId)) {
+            params.set('recipe', cookingId);
+            if (servings > 1) params.set('servings', String(servings));
+            else params.delete('servings');
+        }
+    }
+    let search = params.toString();
+    if (trackerLoaded && !trackerPendingUrl && (screen === 'nutrition' || params.has('items'))) {
+        search = writeTrackerItemsSearch(`?${search}`, trackerSelected).slice(1);
+    }
+    const hash = screen === 'nutrition' ? (location.hash === '#tracker' || location.hash === '#custom' ? location.hash : '#nutrition')
+        : screen === 'select' ? (/(?:^|[?&])items=/.test(search ? `?${search}` : location.search) ? '#select' : '')
+        : `#${screen}`;
+    return `${location.pathname}${search ? `?${search}` : ''}${hash}`;
+}
+
+/** @param {Screen} screen @param {{ push?: boolean }} [opts] */
+function navigateTo(screen, opts = {}) {
+    screen = resolveScreen(screen);
+    const leavingCook = state.screen === 'cooking' && screen !== 'cooking';
     state.screen = screen;
     if (typeof document !== 'undefined') document.title = SCREEN_TITLES[screen];
+    saveAppState();
+    syncScreenLocation(opts.push !== false);
+    if (screen === 'cooking') beginCookWakeSession();
+    else if (leavingCook) endCookWakeSession();
     render();
 }
 
-// WAKE LOCK
-//
-// Prevents the screen from auto-locking while a timer/gate countdown is running. Without
-// it, the screen sleeps mid-cook, the browser suspends the page's JS (including the
-// countdown's setInterval), and a long timer can silently fail to ring.
+function syncScreenLocation(push = false) {
+    if (typeof history === 'undefined' || typeof history.replaceState !== 'function' || typeof location === 'undefined') return;
+    const next = urlForScreen(state.screen);
+    const current = `${location.pathname}${location.search}${location.hash}`;
+    const payload = { screen: state.screen };
+    if (!historyReady) {
+        history.replaceState(payload, '', next);
+        historyReady = true;
+        return;
+    }
+    if (push && (history.state?.screen !== state.screen || next !== current)) history.pushState(payload, '', next);
+    else if (next !== current || history.state?.screen !== state.screen) history.replaceState(payload, '', next);
+}
 
-/** @type {WakeLockSentinel | null} */
-let wakeLockSentinel = null;
+/** @param {Screen | undefined} [hint] */
+function restoreScreenFromHistory(hint) {
+    if (restoringHistory) return;
+    const next = resolveScreen(/** @type {Screen} */ (screenFromLocation() || hint || 'select'));
+    if (next === state.screen) return;
+    restoringHistory = true;
+    navigateTo(next, { push: false });
+    restoringHistory = false;
+}
 
-/** @returns {Promise<void>} */
-async function acquireWakeLock() {
-    if (wakeLockSentinel || !('wakeLock' in navigator)) return;
-    try {
-        wakeLockSentinel = await navigator.wakeLock.request('screen');
-        wakeLockSentinel.addEventListener('release', () => { wakeLockSentinel = null; });
-    } catch (err) {
-        console.error('Wake lock request failed:', err);
+function loadTrackerSelection() {
+    if (trackerLoaded) return;
+    trackerLoaded = true;
+    const storage = trackerStorage(), foods = trackerFoods();
+    const stored = resolveTrackerLoad({ search: '', storage, foods, day: trackerDay }).selected;
+    const loaded = resolveTrackerLoad({ search: typeof location === 'undefined' ? '' : location.search, storage, foods, day: trackerDay });
+    trackerSelected = loaded.selected;
+    trackerUnknown = loaded.unknown;
+    trackerPendingUrl = loaded.pendingUrl;
+    if (loaded.fromUrl) writeTrackerSelection(storage, trackerSelected, trackerDay);
+    const urlItems = trackerPendingUrl ?? (typeof location !== 'undefined' && new URLSearchParams(location.search).has('items') ? trackerSelected : null);
+    if (urlItems && getSelectedRecipes().some((recipe) => (urlItems[`recipe:${recipe.id}`] || 0) !== getNutritionServings(recipe.id))) {
+        trackerSelected = stored;
+        trackerPendingUrl = urlItems;
+        writeTrackerSelection(storage, stored, trackerDay);
     }
 }
 
+function persistTrackerSelection() {
+    writeTrackerDay(trackerStorage(), trackerDay);
+    writeTrackerSelection(trackerStorage(), trackerSelected, trackerDay);
+    syncScreenLocation(false);
+}
+
+// WAKE LOCK: keep the screen on while a cook timer runs or Cook mode was used recently.
+
+/** @type {WakeLockSentinel | null} */
+let wakeLockSentinel = null;
+let lastCookActivityAt = 0;
+let cookIdleTimer = 0;
+let restoringHistory = false;
+
+/** @returns {Promise<void>} */
+async function acquireWakeLock() {
+    if (wakeLockSentinel || !wakeLockSupported()) return;
+    try {
+        wakeLockSentinel = await navigator.wakeLock.request('screen');
+        wakeLockSentinel.addEventListener('release', () => { wakeLockSentinel = null; });
+    } catch { /* optional */ }
+}
+
 function releaseWakeLockIfIdle() {
-    if (state.timers.size > 0) return;
+    if (shouldHoldWakeLock()) return;
     wakeLockSentinel?.release();
     wakeLockSentinel = null;
 }
 
-// The wake lock is auto-released by the browser whenever the document is hidden (e.g. the
-// user switches apps) - if a timer is still running when the page becomes visible again,
-// re-acquire it rather than leaving the screen free to sleep for the rest of the cook.
+function scheduleCookIdleRelease() {
+    if (cookIdleTimer) window.clearTimeout(cookIdleTimer);
+    cookIdleTimer = 0;
+    if (state.screen !== 'cooking' || state.timers.size > 0) return;
+    cookIdleTimer = window.setTimeout(() => {
+        cookIdleTimer = 0;
+        releaseWakeLockIfIdle();
+    }, Math.max(0, COOK_IDLE_MS - (Date.now() - lastCookActivityAt)));
+}
+
+function beginCookWakeSession() {
+    if (!cookSessionActive()) lastCookActivityAt = Date.now();
+    scheduleCookIdleRelease();
+    if (shouldHoldWakeLock()) acquireWakeLock();
+}
+
+function endCookWakeSession() {
+    if (cookIdleTimer) window.clearTimeout(cookIdleTimer);
+    cookIdleTimer = 0;
+    releaseWakeLockIfIdle();
+}
+
+function noteCookActivity() {
+    if (state.screen !== 'cooking') return;
+    lastCookActivityAt = Date.now();
+    scheduleCookIdleRelease();
+    if (shouldHoldWakeLock()) acquireWakeLock();
+}
+
+if (typeof window !== 'undefined') {
+    for (const type of ['pointerdown', 'click', 'keydown', 'touchstart', 'scroll']) {
+        window.addEventListener(type, noteCookActivity, { capture: true, passive: true });
+    }
+}
 if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible' && state.timers.size > 0) acquireWakeLock();
+        if (document.visibilityState === 'visible' && shouldHoldWakeLock()) acquireWakeLock();
     });
 }
 
@@ -3091,35 +5298,121 @@ function formatClockTime(ms) {
     return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+/** @param {number} ms */
+function timerClock(ms) {
+    const date = new Date(ms);
+    return `${date.getHours() % 12 || 12}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+/**
+ * @param {Step} step
+ * @param {number} endAt
+ */
+function timerStartTime(step, endAt) {
+    const saved = cookingTimers.get(step.id);
+    return saved && saved.status !== 'completed' && saved.startedAt !== undefined
+        ? saved.startedAt : endAt - (step.durationSeconds ?? 0) * 1000;
+}
+
+/**
+ * @param {HTMLElement} panel
+ * @param {number} startedAt
+ * @param {number | null} endAt
+ * @param {string} text
+ */
+function renderTimerCard(panel, startedAt, endAt, text) {
+    const left = h('strong', { class: 'timer-time-value', testid: 'timer-left' });
+    /** @param {string} label @param {HTMLElement} value */
+    const column = (label, value) => h('div', { class: 'timer-time-column' },
+        h('span', { class: 'timer-time-label', text: label }), value);
+    const description = h('div', { class: 'timer-card-text', text });
+    panel.replaceChildren(
+        h('div', { class: 'timer-times' },
+            column('Started', h('strong', { class: 'timer-time-value', testid: 'timer-started', text: timerClock(startedAt) })),
+            column('Left', left),
+            column('Ends', h('strong', { class: 'timer-time-value', testid: 'timer-ends', text: endAt === null ? 'Paused' : timerClock(endAt) }))),
+        description);
+    return { left, description };
+}
+
 /**
  * @param {Step} step
  * @param {HTMLElement} panel
  * @param {number} durationSeconds
- * @param {(mm: string, ss: string, dueAtLabel: string) => string} formatLabel
  * @param {(dueAt: number) => void} onComplete
+ * @param {{ endAt?: number, gateRetry?: boolean }} [opts]
  */
 function runCountdown(
     step,
     panel,
     durationSeconds,
-    formatLabel,
-    onComplete
+    onComplete,
+    opts = {}
 ) {
-    const endAt = Date.now() + durationSeconds * 1000;
-    const dueAtLabel = formatClockTime(endAt);
+    const restoring = Number.isFinite(opts.endAt);
+    const endAt = restoring ? /** @type {number} */ (opts.endAt) : Date.now() + durationSeconds * 1000;
+    const startedAt = restoring ? timerStartTime(step, endAt) : endAt - durationSeconds * 1000;
     panel.classList.add('timer');
     acquireWakeLock();
-    const intervalId = window.setInterval(() => {
+    if (!restoring && !panel.classList.contains('sound-check-btn')) rememberCookUndo(step.id, { kind: 'start' });
+    cookingTimers.set(step.id, { status: 'running', endAt, startedAt, gateRetry: opts.gateRetry === true });
+    saveAppState();
+    const text = opts.gateRetry ? 'Cooking more' : scaledStepText(step);
+    const card = renderTimerCard(panel, startedAt, endAt, text);
+    const tick = () => {
         const remaining = Math.max(0, Math.round((endAt - Date.now()) / 1000));
-        const mm = String(Math.floor(remaining / 60)).padStart(2, '0');
-        const ss = String(remaining % 60).padStart(2, '0');
-        panel.textContent = formatLabel(mm, ss, dueAtLabel);
+        card.left.textContent = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}`;
+        const description = opts.gateRetry ? 'Cooking more' : scaledStepText(step);
+        if (card.description.textContent !== description) card.description.textContent = description;
+        refreshCookChrome();
         if (Date.now() >= endAt) {
             stopCountdown(step, panel);
+            if (!panel.classList.contains('sound-check-btn')) {
+                rememberCookUndo(step.id, { kind: 'end', previous: { status: 'running', endAt, startedAt, gateRetry: opts.gateRetry === true } });
+            }
+            cookingTimers.set(step.id, { status: 'completed' });
+            saveAppState();
             onComplete(endAt);
         }
-    }, 1000);
-    state.timers.set(step.id, intervalId);
+    };
+    if (Date.now() < endAt) {
+        const intervalId = window.setInterval(tick, 1000);
+        state.timers.set(step.id, intervalId);
+    }
+    tick();
+    refreshCookChrome();
+}
+
+/**
+ * @param {Step} step
+ * @param {HTMLElement} panel
+ * @param {number} endAt
+ * @param {boolean} gateRetry
+ * @param {() => void} [onDone]
+ */
+function resumeCountdown(step, panel, endAt, gateRetry, onDone) {
+    if (gateRetry) {
+        runCountdown(
+            step, panel, step.durationSeconds ?? 0,
+            (dueAt) => {
+                startAlarm(step, panel, dueAt, () => renderGateQuestion(step, panel, onDone));
+            },
+            { endAt, gateRetry: true },
+        );
+        return;
+    }
+    runCountdown(
+        step, panel, step.durationSeconds ?? 0,
+        (dueAt) => {
+            if (panel.classList.contains('sound-check-btn')) {
+                playSound(panel);
+                completeTimer(step, panel, onDone, dueAt);
+            } else {
+                startAlarm(step, panel, dueAt, () => completeTimer(step, panel, onDone, dueAt));
+            }
+        },
+        { endAt },
+    );
 }
 
 /**
@@ -3128,13 +5421,47 @@ function runCountdown(
  * @param {() => void} [onDone]
  */
 function startTimer(step, panel, onDone) {
+    const previous = cookingTimers.get(step.id);
+    startSingleTimer(step, panel, onDone);
+    if (step.periodicStir?.role !== 'timer' || step.periodicStir.index !== 1 || previous) return;
+    const leader = cookingTimers.get(step.id);
+    if (leader?.status !== 'running' || leader.startedAt === undefined) return;
+    const startedAt = leader.startedAt;
+    for (const member of periodicStirGroup(step, state.cookingPlanSteps)) {
+        if (member === step || member.periodicStir?.role !== 'timer' || cookingTimers.has(member.id)) continue;
+        const memberPanel = document.getElementById(`step-${member.id}`);
+        if (!memberPanel) continue;
+        memberPanel.classList.remove('step-locked');
+        memberPanel.querySelector(':scope > .waiting-pill')?.remove();
+        const endAt = startedAt + (member.durationSeconds ?? 0) * 1000;
+        cookingTimers.set(member.id, { status: 'running', endAt, startedAt, gateRetry: false });
+        resumeCountdown(member, memberPanel, endAt, false, cookStepCallbacks.get(member.id));
+    }
+    saveAppState();
+    refreshCookChrome();
+}
+
+
+/**
+ * @param {Step} step
+ * @param {HTMLElement} panel
+ * @param {() => void} [onDone]
+ */
+function startSingleTimer(step, panel, onDone) {
     if (!step.durationSeconds || state.timers.has(step.id)) return;
+    const saved = cookingTimers.get(step.id);
+    if (saved?.status === 'paused') {
+        if (!(saved.remainingMs > 0)) {
+            completeTimer(step, panel, onDone);
+            return;
+        }
+        resumeCountdown(step, panel, Date.now() + saved.remainingMs, saved.gateRetry === true, onDone);
+        return;
+    }
     runCountdown(
         step, panel, step.durationSeconds,
-        (mm, ss, dueAtLabel) => `${mm}:${ss} ${step.text} - up at ${dueAtLabel} - tap 3× to skip`,
         (dueAt) => {
             if (panel.classList.contains('sound-check-btn')) {
-                // Quick sound test button - beep once and reset immediately, no alarm loop.
                 playSound(panel);
                 completeTimer(step, panel, onDone, dueAt);
             } else {
@@ -3169,8 +5496,20 @@ function renderGateQuestion(step, panel, onDone) {
             },
         },
     });
+    const question = h('div', { class: 'gate-question' });
+    question.append(scaledStepText(step));
+    if (step.href) {
+        question.appendChild(h('a', {
+            class: 'info-step-link',
+            href: step.href,
+            target: '_blank',
+            rel: 'noopener',
+            text: 'Meat temperature chart',
+            on: { click: (ev) => ev.stopPropagation() },
+        }));
+    }
     panel.append(
-        h('div', { class: 'gate-question', text: step.text }),
+        question,
         ...(runCount > 0 ? [h('div', { class: 'gate-run-count', text: `Checked ${runCount}×` })] : []),
         h('div', { class: 'gate-button-row' },
             answer('gate-yes-btn', 'Yes', () => completeTimer(step, panel, onDone)),
@@ -3190,10 +5529,10 @@ function startGateRetryTimer(step, panel, onDone) {
     panel.textContent = '';
     runCountdown(
         step, panel, step.durationSeconds,
-        (mm, ss, dueAtLabel) => `${mm}:${ss} cooking more - up at ${dueAtLabel} - tap 3× to skip`,
         (dueAt) => {
             startAlarm(step, panel, dueAt, () => renderGateQuestion(step, panel, onDone));
-        }
+        },
+        { gateRetry: true },
     );
 }
 
@@ -3204,6 +5543,8 @@ function startGateRetryTimer(step, panel, onDone) {
  */
 function skipGateRetryTimer(step, panel, onDone) {
     stopCountdown(step, panel);
+    cookingTimers.delete(step.id);
+    saveAppState();
     renderGateQuestion(step, panel, onDone);
 }
 
@@ -3220,7 +5561,10 @@ function createAlarmAudio() {
     });
 }
 
-const audio = createAlarmAudio();
+/** @type {HTMLAudioElement | null} */
+let audio = null;
+/** @returns {HTMLAudioElement} */
+function getAudio() { return audio ?? (audio = createAlarmAudio()); }
 
 /**
  * audio.play() can silently reject (e.g. autoplay blocked after the page has sat idle/
@@ -3259,23 +5603,23 @@ function showSoundErrorOnPanel(panel, err) {
 
 /** @param {HTMLElement} [panel] */
 function playSound(panel) {
-    audio.currentTime = 0;
-    audio.play().then(hideSoundBlockedBanner).catch((err) => {
+    const alarm = getAudio();
+    audio = alarm;
+    alarm.currentTime = 0;
+    alarm.play().then(hideSoundBlockedBanner).catch((err) => {
         console.error(err);
         showSoundBlockedBanner();
         if (panel) showSoundErrorOnPanel(panel, err);
     });
 }
 
-// A timer/gate step that reaches zero shows a 30s countdown ("in case the
-// initial sound is missed"), then rings continuously until the user taps
+// A finished timer/gate shows a 30s countdown, then rings until the user taps
 // anywhere on the site or hits Stop Alarm.
 const ALARM_WARNING_SECONDS = 30;
 
-// Steps whose alarm is currently ringing (countdown or continuous phase),
-// keyed by step id, so a click anywhere on the page can dismiss them.
-const activeAlarms = /** @type {Map<number, { panel: HTMLElement; onAcknowledge: () => void }>} */ (new Map());
-// Steps currently in the continuous-loop phase - the shared `audio` element only
+// Ringing alarms, keyed by step id.
+const activeAlarms = /** @type {Map<number, { panel: HTMLElement; onAcknowledge: () => void; dueAt?: number; gateRetry?: boolean }>} */ (new Map());
+// Continuous-loop alarm steps; the shared `audio` element only
 // truly stops once none of them are ringing anymore.
 const continuousRingSteps = /** @type {Set<number>} */ (new Set());
 
@@ -3307,7 +5651,7 @@ function startAlarm(step, panel, dueAt, onAcknowledge) {
 
     const countdown = h('div', { class: 'ringing-countdown' });
     panel.append(
-        h('div', { class: 'ringing-label', text: `⏰ ${step.text} - time's up!` }),
+        h('div', { class: 'ringing-label', text: `⏰ ${scaledStepText(step)} - time's up!` }),
         countdown,
         h('button', {
             class: 'stop-alarm-btn', text: 'Stop Alarm',
@@ -3315,7 +5659,7 @@ function startAlarm(step, panel, dueAt, onAcknowledge) {
         }),
     );
 
-    activeAlarms.set(step.id, { panel, onAcknowledge });
+    activeAlarms.set(step.id, { panel, onAcknowledge, dueAt, gateRetry: step.type === 'gate' });
 
     let remaining = ALARM_WARNING_SECONDS;
     let ringingContinuously = false;
@@ -3335,6 +5679,7 @@ function startAlarm(step, panel, dueAt, onAcknowledge) {
 
     updateDisplay();
     playSound(panel);
+    refreshCookChrome();
 
     const intervalId = window.setInterval(() => {
         if (!ringingContinuously) {
@@ -3352,7 +5697,7 @@ function startAlarm(step, panel, dueAt, onAcknowledge) {
 /** @param {number} stepId */
 function startContinuousRing(stepId) {
     continuousRingSteps.add(stepId);
-    audio.loop = true;
+    getAudio().loop = true;
     playSound(activeAlarms.get(stepId)?.panel);
 }
 
@@ -3360,9 +5705,10 @@ function startContinuousRing(stepId) {
 function stopContinuousRing(stepId) {
     continuousRingSteps.delete(stepId);
     if (continuousRingSteps.size === 0) {
-        audio.loop = false;
-        audio.pause();
-        audio.currentTime = 0;
+        const alarm = getAudio();
+        alarm.loop = false;
+        alarm.pause();
+        alarm.currentTime = 0;
     }
 }
 
@@ -3387,12 +5733,9 @@ function acknowledgeAlarm(stepId) {
     alarm.onAcknowledge();
 }
 
-// Any interaction anywhere on the page - any button, any click - dismisses
-// whatever alarm(s) are currently ringing.
+// Any click dismisses ringing alarms.
 if (typeof document !== 'undefined') {
     document.addEventListener('click', () => {
-        // Capture before dismissing: retry blocked playback only when this click is actually
-        // dismissing a still-active (blocked) alarm, so the user hears at least one beep for
         // it - not for every future unrelated click for the rest of the session.
         const retryBlockedSound = activeAlarms.size > 0 && soundBlockedBanner !== null;
         for (const stepId of [...activeAlarms.keys()]) acknowledgeAlarm(stepId);
@@ -3408,6 +5751,118 @@ function createSoundTestPanel() {
     return panel;
 }
 
+/**
+ * Close every open Cooking overflow menu.
+ * @param {EventTarget | null} [keep]
+ */
+function closeCookMoreMenus(keep) {
+    for (const menu of document.querySelectorAll('details.cook-more')) {
+        const details = /** @type {HTMLDetailsElement} */ (menu);
+        if (!details.open) continue;
+        if (keep instanceof Node && details.contains(keep)) continue;
+        details.open = false;
+    }
+}
+
+function resetCookSectionExpansion() {
+    cookSectionExpanded.future = false;
+    cookSectionExpanded.completed = false;
+    cookingUndoDetails = [];
+}
+
+function restartCooking() {
+    resetCookSectionExpansion();
+    for (const id of state.timers.values()) window.clearInterval(id);
+    state.timers.clear();
+    for (const id of [...state.ringingAlarms.keys()]) stopAlarm(id);
+    activeAlarms.clear();
+    stopContinuousRing(0);
+    cookingDone.clear();
+    cookingSkipped.clear();
+    cookingTimers.clear();
+    cookingUndo = [];
+    state.gateRunCounts.clear();
+    state.cookingStartedAt = Date.now();
+    cookingElapsedActive = false;
+    randomStepRolls = {};
+    saveAppState();
+    renderCookingScreen();
+    window.scrollTo?.({ top: 0 });
+    announce("Recipe restarted.");
+}
+
+/** @param {HTMLElement} trigger */
+function openRestartCookDialog(trigger) {
+    document.querySelector('.cook-restart-dialog')?.remove();
+    const dialog = h('dialog', { class: 'cook-restart-dialog', testid: 'cook-restart-dialog', attrs: { 'aria-label': 'Restart recipe?' } });
+    const close = () => {
+        if (typeof dialog.close === 'function' && dialog.open) dialog.close();
+        dialog.remove();
+        if (trigger.isConnected) trigger.focus();
+    };
+    /** @param {string} text @param {string} id @param {() => void} click */
+    const button = (text, id, click) => h('button', { class: `cook-restart-btn cook-restart-${id}`, text, testid: `cook-restart-${id}`, on: { click } });
+    const cancel = button('Cancel', 'cancel', close);
+    const confirm = button('Restart', 'confirm', () => { close(); restartCooking(); });
+    dialog.append(
+        h('h2', { text: 'Restart recipe?' }),
+        h('p', { text: 'This resets all completed steps, timers, and Undo history. Your selected recipes and scale will stay the same.' }),
+        h('div', { class: 'cook-restart-actions' }, cancel, confirm),
+    );
+    dialog.addEventListener('cancel', (ev) => { ev.preventDefault(); close(); });
+    getElement('app').appendChild(dialog);
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.setAttribute('open', '');
+    cancel.focus();
+}
+
+/**
+ * Overflow menu for secondary Cooking actions: Sound Test and Copy.
+ * @param {Recipe[]} recipes
+ * @returns {HTMLDetailsElement}
+ */
+function createCookMoreMenu(recipes) {
+    const details = h('details', { class: 'cook-more', testid: 'cook-more' });
+    const summary = h('summary', {
+        class: 'cook-more-btn',
+        text: '⋯',
+        testid: 'cook-more-actions',
+        attrs: { 'aria-label': 'More actions' },
+    });
+    const sound = createSoundTestPanel();
+    sound.addEventListener('click', () => {
+        details.open = false;
+    });
+    const copies = recipes.map((recipe) => {
+        const btn = createCopyButton(recipe.id, 'cook-more-item');
+        if (recipes.length > 1) {
+            btn.textContent = `Copy ${recipe.name}`;
+            btn.dataset.copyLabel = btn.textContent;
+        }
+        btn.addEventListener('click', () => {
+            details.open = false;
+        });
+        return btn;
+    });
+    details.append(summary, h('div', { class: 'cook-more-menu' }, sound, ...copies,
+        h('button', { class: 'cook-more-item', text: 'Restart recipe', testid: 'cook-restart',
+            on: { click: () => { details.open = false; openRestartCookDialog(summary); } } })));
+    return details;
+}
+
+if (typeof document !== 'undefined') {
+    document.addEventListener('click', (ev) => {
+        closeCookMoreMenus(ev.target);
+    });
+    document.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Escape') return;
+        const open = [...document.querySelectorAll('details.cook-more')].find((menu) => /** @type {HTMLDetailsElement} */ (menu).open);
+        if (!open) return;
+        closeCookMoreMenus();
+        open.querySelector('summary')?.focus();
+    });
+}
+
 // URL ROUTING
 /** @returns {string | null} */
 function getRecipeIdFromURL() {
@@ -3418,24 +5873,28 @@ function getRecipeIdFromURL() {
 // SCREEN: PREP
 function renderPrepScreen() {
     const root = screen('Prep');
+    prependScreenBackButton(root, () => navigateTo('select'));
 
     let anyFound = false;
     getSelectedRecipes().filter(r => !r.adhoc).forEach(recipe => {
-        const count = getServings(recipe.id);
-        const prepSteps = [...walkSteps(recipe.steps)].filter(s => s.prep);
+        const count = getCookServings(recipe.id);
+        const prepSteps = [...walkSteps(cookSteps(recipe, count))].filter(s => s.prep);
         if (prepSteps.length === 0) return;
         anyFound = true;
 
         root.appendChild(h('div', { class: 'prep-recipe-title', text: recipe.name + (count > 1 ? ` ×${count}` : '') }));
 
-        const infoSteps = [...walkSteps(recipe.steps)].filter(s => s.type === 'info');
+        const infoSteps = [...walkSteps(cookSteps(recipe, count))].filter(s => s.type === 'info');
         if (infoSteps.length > 0) root.appendChild(notesBox('prep', infoSteps));
 
         prepSteps.forEach(step => {
             const card = h('div', { class: 'panel prep-step', on: { click: () => card.classList.toggle('prep-done') } },
-                h('span', { text: step.text }),
+                h('span', { text: scaledStepText(step) }),
                 step.ingredients && step.ingredients.length > 0 && h('div', {
-                    class: 'prep-step-ingredients', text: step.ingredients.map(i => formatIngredient(i)).join(', '),
+                    class: 'prep-step-ingredients',
+                    text: step.ingredients.map((ing) => formatIngredient(/** @type {Ingredient} */ ({
+                        ...ing, quantity: (ing.quantity ?? 0) * (recipeHasExplicitScales(recipe) ? 1 : (getCookServings(step.recipeId ?? '') || 1)),
+                    }))).join(', '),
                 }),
             );
             root.appendChild(card);
@@ -3443,11 +5902,13 @@ function renderPrepScreen() {
     });
 
     if (!anyFound) root.appendChild(h('p', { text: 'No prep steps in the selected recipes.', class: 'muted-note' }));
-    root.appendChild(backButton('← Back', () => navigateTo('select')));
+    appendScreenBackButton(root, () => navigateTo('select'));
 }
 
 // RENDER
+let applyPendingUpdate = () => {};
 function render() {
+    queueMicrotask(() => applyPendingUpdate());
     switch (state.screen) {
         case 'select':         return renderSelectScreen();
         case 'shopping':       return renderShoppingScreen();
@@ -3539,6 +6000,7 @@ export function schedulePlan(cfg, recipes) {
 
 function renderPlanScreen() {
     const root = screen('Day Planner');
+    prependScreenBackButton(root, () => navigateTo('select'));
     let cfg = loadPlanConfig();
 
     // ── Config panel ──────────────────────────────────────────
@@ -3580,7 +6042,7 @@ function renderPlanScreen() {
 
             blockList.appendChild(h('div', { class: 'plan-block-row' },
                 ...timeField('start'),
-                h('span', { text: '→', class: 'plan-block-sep', attrs: { 'aria-hidden': 'true' } }),
+                h('span', { text: '→', class: 'plan-block-sep' }),
                 ...timeField('end'),
                 hiddenLabel(typeSelect.id, `Block ${idx + 1} place`),
                 typeSelect,
@@ -3682,7 +6144,7 @@ function renderPlanScreen() {
 
     renderBlocks();
     scheduleAndRender();
-    root.appendChild(backButton('← Back', () => navigateTo('select')));
+    appendScreenBackButton(root, () => navigateTo('select'));
 }
 
 // BUILD INFO
@@ -3707,26 +6169,37 @@ function bootstrap() {
     document.body.innerHTML = `<div id="app"></div><div id="status-live" class="visually-hidden" role="status" aria-live="polite"></div>`;
     document.title = SCREEN_TITLES[state.screen];
     document.addEventListener('click', () => unlockAudioContext(), { once: true });
+    window.addEventListener('popstate', (ev) => {
+        restoreScreenFromHistory(/** @type {Screen | undefined} */ (ev.state?.screen));
+    });
+    window.addEventListener('hashchange', () => {
+        restoreScreenFromHistory();
+    });
 
-    // iOS Safari fires its own non-standard gesture events for pinch-zoom that aren't
-    // fully covered by touch-action - block those directly. Feature-detected since only
-    // WebKit dispatches them.
-    if ('ongesturestart' in document) {
-        document.addEventListener('gesturestart', (e) => e.preventDefault());
-    }
-
+    loadAppState();
+    trackerDay = localIsoDate();
+    loadTrackerSelection();
     const recipeIdFromURL = getRecipeIdFromURL();
-    if (recipeIdFromURL && state.recipes.has(recipeIdFromURL)) {
-        state.selectedRecipeIds = [recipeIdFromURL];
+    if (recipeIdFromURL && state.recipes.has(resolveRecipeRef(recipeIdFromURL).id)) {
+        const ref = resolveRecipeRef(recipeIdFromURL);
+        const urlServings = Number(new URLSearchParams(window.location.search).get('servings'));
+        const recipe = state.recipes.get(ref.id);
+        const requested = Number.isFinite(urlServings) && urlServings > 0 ? urlServings : ref.servings;
+        const allowed = recipeAllowedScales(recipe);
+        const servings = recipe?.scalable
+            ? (allowed.length ? (allowed.includes(requested) ? requested : recipeDefaultScale(recipe)) : requested)
+            : 1;
+        state.selectedRecipeIds = Array(servings).fill(ref.id);
         unlockAudioContext();
-        navigateTo('cooking');
-    } else {
-        render();
     }
+    navigateTo(screenFromLocation() || (recipeIdFromURL ? 'cooking' : state.screen), { push: false });
     registerRecipeAgentTools();
+    applyPendingUpdate = registerOffline({
+        safe: () => state.screen !== 'cooking' && state.timers.size === 0 && state.ringingAlarms.size === 0 &&
+            ![...cookingTimers.values()].some((timer) => timer.status === 'running' || timer.status === 'paused'),
+        save: saveAppState,
+    }) || (() => {});
 }
-
-const RECIPE_SCREENS = ['select', 'shopping', 'cooking', 'nutrition', 'add-ingredient', 'prep', 'plan'];
 
 function registerRecipeAgentTools() {
     registerAgentTools([
@@ -3754,8 +6227,8 @@ function registerRecipeAgentTools() {
             inputSchema: { type: 'object', properties: {} },
             execute() {
                 return {
-                    selected: [...countBy(state.selectedRecipeIds)].map(([id, servings]) => ({
-                        id, name: state.recipes.get(id)?.name ?? id, servings,
+                    selected: [...countBy(state.selectedRecipeIds)].map(([id]) => ({
+                        id, name: state.recipes.get(id)?.name ?? id, servings: getCookServings(id), nutritionServings: getNutritionServings(id),
                     })),
                 };
             },
@@ -3771,11 +6244,11 @@ function registerRecipeAgentTools() {
             },
             /** @param {any} input */
             execute(input) {
-                const recipe = typeof input?.recipeId === 'string' ? state.recipes.get(input.recipeId) : undefined;
+                const recipe = typeof input?.recipeId === 'string' ? state.recipes.get(resolveRecipeRef(input.recipeId).id) : undefined;
                 if (!recipe) return { error: 'Unknown recipe id. Call search-recipes first.' };
-                addServing(recipe.id);
+                addServing(input.recipeId);
                 render();
-                return { recipeId: recipe.id, name: recipe.name, servings: getServings(recipe.id) };
+                return { recipeId: recipe.id, name: recipe.name, servings: getCookServings(recipe.id) };
             },
             annotations: { readOnlyHint: false },
         },
@@ -3793,7 +6266,7 @@ function registerRecipeAgentTools() {
                 if (getServings(input.recipeId) === 0) return { error: 'That recipe has no selected servings.' };
                 removeServing(input.recipeId);
                 render();
-                return { recipeId: input.recipeId, servings: getServings(input.recipeId) };
+                return { recipeId: resolveRecipeRef(input.recipeId).id, servings: getCookServings(input.recipeId) };
             },
             annotations: { readOnlyHint: false },
         },
@@ -3815,6 +6288,144 @@ function registerRecipeAgentTools() {
             },
             annotations: { readOnlyHint: false },
         },
+        {
+            name: 'search-nutrition-catalog',
+            description: 'Search stored recipes, products, and staples. Returns canonical keys for ?items= links.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    query: { type: 'string', description: 'Name, brand, alias, or key. Empty lists a short sample.' },
+                    type: { type: 'string', enum: ['all', 'recipe', 'product', 'staple'] },
+                },
+            },
+            /** @param {any} input */
+            execute(input) {
+                const query = typeof input?.query === 'string' ? input.query : '';
+                const type = typeof input?.type === 'string' ? input.type : 'all';
+                const items = filterTrackerMenu(trackerMenuGroups(), query, type).flatMap((/** @type {any} */ group) => group.items).slice(0, 20)
+                    .map((/** @type {any} */ food) => ({
+                        key: food.key, name: food.name, type: food.kind, serving: food.serving,
+                        calories: food.calories.value, protein: food.protein.value, carbs: food.carbs.value, fat: food.total_fat.value,
+                    }));
+                return { urlTemplate: TRACKER_URL_TEMPLATE, items };
+            },
+            annotations: { readOnlyHint: true },
+        },
+        {
+            name: 'nutrition-totals',
+            description: 'Calculate exact stored nutrition totals for catalog keys and quantities.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    items: {
+                        type: 'array',
+                        items: { type: 'object', properties: { key: { type: 'string' }, quantity: { type: 'number' } }, required: ['key'] },
+                    },
+                },
+                required: ['items'],
+            },
+            /** @param {any} input */
+            execute(input) {
+                const foods = trackerFoods();
+                const list = Array.isArray(input?.items) ? input.items : [];
+                const unknown = list.map((/** @type {any} */ item) => item?.key).filter((/** @type {string} */ key) => key && !resolveTrackerFood(foods, key));
+                const { selected, totals } = trackerTotalsForItems(foods, list);
+                return { selected, totals, unknown, url: trackerItemsUrl(selected) };
+            },
+            annotations: { readOnlyHint: true },
+        },
+        {
+            name: 'build-tracker-link',
+            description: 'Build a main.html?items= URL from catalog keys and optional quantities.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    items: {
+                        type: 'array',
+                        items: { type: 'object', properties: { key: { type: 'string' }, quantity: { type: 'number' } }, required: ['key'] },
+                    },
+                },
+                required: ['items'],
+            },
+            /** @param {any} input */
+            execute(input) {
+                const foods = trackerFoods();
+                const list = Array.isArray(input?.items) ? input.items : [];
+                /** @type {string[]} */
+                const unknown = [];
+                /** @type {Record<string, number>} */
+                const selected = {};
+                for (const item of list) {
+                    const food = resolveTrackerFood(foods, item?.key);
+                    const quantity = Number(item?.quantity ?? 1);
+                    if (!food?.key || !(quantity > 0)) unknown.push(item?.key);
+                    else selected[food.key] = (selected[food.key] || 0) + quantity;
+                }
+                return { items: serializeTrackerItems(selected), url: trackerItemsUrl(selected), unknown };
+            },
+            annotations: { readOnlyHint: true },
+        },
+        {
+            name: 'list-tracker-foods',
+            description: 'List tracker foods and the current food log.',
+            inputSchema: { type: 'object', properties: {} },
+            execute() {
+                loadTrackerSelection();
+                const foods = trackerFoods();
+                return {
+                    foods: Object.values(foods).map((food) => ({ key: food.key, name: food.name, type: food.kind })),
+                    selected: Object.entries(trackerSelected).map(([key, quantity]) => ({ key, name: foods[key]?.name ?? key, quantity })),
+                };
+            },
+            annotations: { readOnlyHint: true },
+        },
+        {
+            name: 'set-tracker-quantity',
+            description: 'Set a tracker food quantity. Zero removes it.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    key: { type: 'string', description: 'Food key from search-nutrition-catalog.' },
+                    quantity: { type: 'number', minimum: 0 },
+                },
+                required: ['key', 'quantity'],
+            },
+            /** @param {any} input */
+            execute(input) {
+                if (typeof input?.key !== 'string' || !Number.isFinite(input?.quantity) || input.quantity < 0) {
+                    return { error: 'Pass a food key and a quantity of zero or more.' };
+                }
+                const food = resolveTrackerFood(trackerFoods(), input.key);
+                if (!food?.key) return { error: `Unknown food key "${input.key}".` };
+                loadTrackerSelection();
+                if (input.quantity === 0) delete trackerSelected[food.key];
+                else trackerSelected[food.key] = input.quantity;
+                persistTrackerSelection();
+                if (state.screen === 'nutrition') renderNutritionScreen();
+                return { key: food.key, quantity: trackerSelected[food.key] ?? 0 };
+            },
+            annotations: { readOnlyHint: false },
+        },
+        {
+            name: 'build-custom-food',
+            description: 'Build JSON for a custom food.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    name: { type: 'string' },
+                    ...Object.fromEntries(TRACKER_NUTRIENTS.map(([key, label]) => [key, { type: 'number', minimum: 0, description: label }])),
+                },
+                required: ['name', ...TRACKER_NUTRIENTS.map(([key]) => key)],
+            },
+            /** @param {any} input */
+            execute(input) {
+                /** @type {Record<string, unknown>} */
+                const values = {};
+                for (const [key] of TRACKER_NUTRIENTS) values[key] = input?.[key];
+                return customFoodRecord(typeof input?.name === 'string' ? input.name : '', values);
+            },
+            annotations: { readOnlyHint: false },
+        },
     ]);
 }
 
@@ -3828,15 +6439,8 @@ export const stores = {
 // INGREDIENT FACTORY
 /** @typedef {Partial<IngredientFields>} IngredientDefaults */
 
-// Every ingredient must resolve to real nutrition data - there is no "missing" path. That data
-// can live in exactly one of two places, and the two overloads below are what enforce it at
-// compile time:
-//   1. A single `nutrition` label on the ingredient itself - for a true single product just
-//      sold at multiple retailers (e.g. the same jar of jam at Amazon vs. Whole Foods).
-//   2. `nutrition` on every entry in `products` - for a genuine multi-SKU category (e.g. peanut
-//      butter: Organic Unsweetened / Creamy / Crunchy really do have different macros, so no
-//      single generic number would be honest for whichever variant isn't selected).
-// Passing neither is a compile error, not a silently-missing-data ingredient.
+// Nutrition is required: one ingredient label, or a label on every product when
+// the variants differ. Passing neither is a compile error.
 /**
  * @overload
  * @param {string} name
@@ -3854,20 +6458,34 @@ export const stores = {
  * @param {IngredientDefaults} [defaults]
  */
 function ingredientFactory(name, defaults = {}) {
-    return /** @param {number} quantity @param {Unit} unit @returns {Ingredient} */ (quantity, unit) => {
+    return /** @param {number} quantity @param {Unit} unit @param {{ estimate?: boolean, checkAfter?: Step }} [opts] @returns {Ingredient} */ (quantity, unit, opts = {}) => {
         /** @type {any} */
-        const ing = { name, quantity, unit, ...defaults };
+        const ing = { name, quantity, unit, ...defaults, ...opts };
         ing.rename = /** @param {string} newName */ (newName) => { ing.name = newName; };
         return /** @type {Ingredient} */ (/** @type {unknown} */ (ing));
     };
 }
 
+/** @param {number} calories @param {number} carbs @param {number} [sodium] @param {number} [fiber] */
+function scoop(calories, carbs, sodium = 0, fiber = 0) {
+    return { [u.unit.name]: { servings: 30, servingSize: 1, calories, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs, sodium, sugar: 0, protein: 0, fiber } };
+}
+const LONGEVITY_MIX_MICROS = { vitaminC: 250, calcium: 400, magnesium: 150, creatineMg: 3000, caAkg: 2000, taurine: 1500, glycine: 1200, lysine: 1000, glucosamine: 750, glutathione: 250, theanine: 200, hyaluronate: 120 };
+const MICRO_UNITS = /** @type {Record<string, string>} */ ({ vitaminD: 'mcg', vitaminK1: 'mcg', vitaminK2Mk7: 'mcg', folate: 'mcg', vitaminB12: 'mcg', biotin: 'mcg', iodine: 'mcg', selenium: 'mcg', vitaminA: 'mcg' });
+const MICRO_ROWS = MICRO_KEYS.map((key) => [key.replace(/([A-Z])/g, ' $1').replace(/^./, (ch) => ch.toUpperCase()), key, MICRO_UNITS[key] || 'mg']);
+
+/** @param {string} name @param {number} [calories] @param {number} [fat] @param {Partial<NutritionTotals>} [micros] */
+function blueprintPill(name, calories = 0, fat = 0, micros = {}) {
+    return ingredientFactory(name, {
+        products: [{
+            brand: 'Blueprint', variant: name, size: 60, sizeUnit: u.unit,
+            nutrition: { [u.unit.name]: { servings: 30, servingSize: 1, calories, fat, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0, ...micros } },
+        }],
+    });
+}
+
 // ITEMS
 export const i = {
-    // No nutrition available yet - a real fruit with meaningful calories/carbs, so a zero
-    // placeholder would be actively misleading.
-    // Generic/typical nutrition (not from this listing's own label) - a standard whole
-    // grapefruit, ~236g. Real produce values, just not brand-specific.
     grapefruit: ingredientFactory('Pink Grapefruit', {
         products: [{
             brand: 'Organic', variant: 'Red Grapefruit', size: 1, sizeUnit: u.unit,
@@ -3878,8 +6496,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - vinegar is close enough to calorie-free at
-    // typical usage to be a defensible placeholder (same reasoning as whiteVinegar above).
     champagneVinegar: ingredientFactory('Champagne Vinegar', {
         products: [{
             brand: 'O Olive Oil & Vinegar', variant: 'California Champagne Vinegar', size: 10.1, sizeUnit: u.fluidOunce,
@@ -3890,8 +6506,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - salt is essentially
-    // pure sodium chloride regardless of brand, so ~2300mg sodium/tsp is a standard real value.
     seaSalt: ingredientFactory('Sea Salt', {
         products: [{
             brand: 'Ancient', variant: 'Spring Salt, Organic', size: 7, sizeUnit: u.ounce, organic: true,
@@ -3902,8 +6516,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - the label is image-only on Amazon (typical
-    // for dried herbs), so this is a placeholder, not a real (scraped or measured) value.
     rosemary: ingredientFactory('Rosemary', {
         products: [{
             brand: '365', variant: 'Organic', organic: true,
@@ -3914,14 +6526,19 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard mushroom
-    // values, per roughly one whole king trumpet mushroom (~100g).
     kingOysterMushroom: ingredientFactory('King Trumpet Mushroom', {
         products: [{
             brand: 'Mushroom King Farm', variant: 'Organic Sliced', size: 4, sizeUnit: u.ounce, organic: true,
             listings: [{ price: 6.29, link: 'https://www.amazon.com/MUSHROOM-Organic-King-Trumpet-Mushrooms/dp/B0F9LQG2V8' }],
             nutrition: {
                 [u.unit.name]: { servings: 1, servingSize: 1, calories: 22, fat: 0.3, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 3, sodium: 5, sugar: 2, protein: 3, fiber: 1 },
+            },
+        },
+        {
+            brand: 'Ri Mushroom Co', variant: 'Organic King Trumpet (8 oz)', size: 8, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 9.99, link: 'https://www.amazon.com/dp/B0HBQSYC42' }],
+            nutrition: {
+                [u.ounce.name]: { servings: 8, servingSize: 1, calories: 13.15, fat: 0.09, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 2.41, sodium: 0.22, sugar: 0, protein: 0.68, fiber: 0.85 },
             },
         }],
     }),
@@ -3946,8 +6563,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard fennel bulb
-    // values, per one medium bulb (~234g).
     fennel: ingredientFactory('Fennel', {
         products: [{
             brand: 'Organic', size: 1, sizeUnit: u.unit,
@@ -3958,8 +6573,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard radicchio
-    // values, per one head (~350g).
     radicchio: ingredientFactory('Radicchio', {
         products: [{
             brand: 'Organic', size: 1, sizeUnit: u.unit,
@@ -3970,8 +6583,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - the label is image-only on Amazon (typical
-    // for dried herbs), so this is a placeholder, not a real (scraped or measured) value.
     dillWeed: ingredientFactory('Dill Weed', {
         products: [{
             brand: '365', variant: 'Organic', size: 0.46, sizeUnit: u.ounce, organic: true,
@@ -3982,9 +6593,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - the label is image-only on Amazon; distilled
-    // white vinegar is also close enough to calorie-free at typical usage to be a defensible
-    // placeholder even so, but flagging same as the others since it's not from a real label.
     whiteVinegar: ingredientFactory('White Vinegar', {
         products: [{
             brand: '365', variant: 'Organic Distilled', size: 32, sizeUnit: u.fluidOunce, organic: true,
@@ -4005,9 +6613,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - recipes use this by the spray (a mister/pump dose, ~0.2g),
-    // which is genuinely small enough that standard cooking-oil-spray labels round it to
-    // 0 cal/0g fat per spray (the same convention as e.g. PAM) - not a placeholder zero.
     avocadoOil: ingredientFactory('Avocado Oil', {
         shimmerAt: 330,
         products: [{
@@ -4015,12 +6620,11 @@ export const i = {
             listings: [{ price: 14.99, link: 'https://www.amazon.com/CHOSEN-FOODS-Organic-100-Avocado/dp/B0CTCXXG2J' }],
             nutrition: {
                 [u.spray.name]: { servings: 1, servingSize: 1, calories: 0, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
+                [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 124, fat: 14, saturatedFat: 1.6, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
             },
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard honey-mustard
-    // dressing values, per 1 tbsp (15g).
     honeyDijonMustard: ingredientFactory('Honey Dijon Mustard', {
         products: [{
             brand: 'SideDish', variant: 'Honey Dijon Dressing', size: 8, sizeUnit: u.fluidOunce,
@@ -4031,20 +6635,26 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - a standard medium
-    // orange, ~131g.
     orange: ingredientFactory('Orange', {
         products: [{
+            brand: 'Whole Foods Market', variant: 'Organic Navel Orange', size: 1, sizeUnit: u.pound, bulk: true, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 2.29, link: 'https://www.amazon.com/dp/B000P6L3ZU' }],
+            nutrition: {
+                // USDA FDC 169917, Oranges, raw, navels. 1 fruit (2-7/8" dia) = 140 g. Folate is DFE.
+                [u.unit.name]: { servings: 1, servingSize: 1, calories: 68.6, fat: 0.21, saturatedFat: 0.0238, transFat: 0, cholesterol: 0, carbs: 17.5, sodium: 1.4, sugar: 11.9, protein: 1.274, fiber: 3.08, potassium: 232.4, magnesium: 15.4, calcium: 60.2, iron: 0.182, zinc: 0.112, copper: 0.0546, selenium: 0, manganese: 0.0406, phosphorus: 32.2, folate: 47.6, thiamin: 0.0952, riboflavin: 0.0714, niacin: 0.595, vitaminB6: 0.1106, vitaminA: 16.8, vitaminC: 82.74, vitaminE: 0.21, vitaminK1: 0, choline: 11.76 },
+                [u.ounce.name]: { servings: 16, servingSize: 1, calories: 13.8913, fat: 0.0425, saturatedFat: 0.0048, transFat: 0, cholesterol: 0, carbs: 3.5438, sodium: 0.2835, sugar: 2.4097, protein: 0.258, fiber: 0.6237, potassium: 47.053, magnesium: 3.1184, calcium: 12.1903, iron: 0.0369, zinc: 0.0227, copper: 0.0111, selenium: 0, manganese: 0.0082, phosphorus: 6.5204, folate: 9.6388, thiamin: 0.0193, riboflavin: 0.0145, niacin: 0.1205, vitaminB6: 0.0224, vitaminA: 3.4019, vitaminC: 16.7546, vitaminE: 0.0425, vitaminK1: 0, choline: 2.3814 },
+            },
+        },
+        {
             brand: 'Organic', variant: 'Valencia', size: 1, sizeUnit: u.unit,
             listings: [{ price: 1.32, link: 'https://www.amazon.com/365-by-Whole-Foods-Market/dp/B003TQ3554' }],
             nutrition: {
-                [u.unit.name]: { servings: 1, servingSize: 1, calories: 62, fat: 0.2, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 15, sodium: 0, sugar: 12, protein: 1, fiber: 3 },
+                // USDA FDC 169916, Oranges, raw, California, valencias. 1 fruit (2-5/8" dia) = 121 g. Folate is DFE. Selenium, vitamin E, vitamin K, and choline are not reported.
+                [u.unit.name]: { servings: 1, servingSize: 1, calories: 62, fat: 0.2, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 15, sodium: 0, sugar: 12, protein: 1, fiber: 3, potassium: 216.6, magnesium: 12.1, calcium: 48.4, iron: 0.1089, zinc: 0.0726, copper: 0.0448, manganese: 0.0278, phosphorus: 20.57, folate: 47.19, thiamin: 0.1053, riboflavin: 0.0484, niacin: 0.3315, vitaminB6: 0.0762, vitaminA: 14.52, vitaminC: 58.685 },
             },
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard arugula
-    // values, per 100g.
     arugula: ingredientFactory('Arugula', {
         products: [{
             brand: '365', variant: 'Organic Baby Arugula Salad', size: 5, sizeUnit: u.ounce, organic: true,
@@ -4055,15 +6665,19 @@ export const i = {
         }],
     }),
 
-    // Cholesterol left at 0 - the scraped nutrition table for this listing didn't include a
-    // cholesterol line at all (dairy sour cream normally has some), so that field specifically
-    // is unconfirmed rather than a verified zero. Everything else here is real scraped data.
     sourCream: ingredientFactory('Sour Cream', {
         products: [{
             brand: '365', variant: 'Organic', size: 16, sizeUnit: u.ounce, organic: true,
             listings: [{ store: stores.wholeFoods, price: 3.39, link: 'https://www.amazon.com/365-Whole-Foods-Market-Organic/dp/B07BS4YGL5' }],
             nutrition: {
                 [u.tbsp.name]: { servings: 8, servingSize: 2, calories: 60, fat: 5, saturatedFat: 3, transFat: 0, cholesterol: 0, carbs: 2, sodium: 20, sugar: 2, protein: 1, fiber: 0 },
+            },
+        },
+        {
+            brand: 'Organic Valley', variant: 'Organic Sour Cream (16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 5.49, link: 'https://www.amazon.com/dp/B000O6GA5O' }],
+            nutrition: {
+                [u.tbsp.name]: { servings: 15, servingSize: 2, calories: 60, fat: 5, saturatedFat: 3.5, transFat: 0, cholesterol: 25, carbs: 2, sodium: 20, sugar: 1, protein: 1, fiber: 0 },
             },
         }],
     }),
@@ -4078,8 +6692,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - Amazon's label for this listing is
-    // image-only, so this is a placeholder, not a real (scraped or measured) value.
     garlicPowder: ingredientFactory('Garlic Powder', {
         products: [{
             brand: '365', variant: 'Organic', size: 2.33, sizeUnit: u.ounce, organic: true,
@@ -4090,8 +6702,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - Amazon's label for this listing is
-    // image-only, so this is a placeholder, not a real (scraped or measured) value.
     onionPowder: ingredientFactory('Onion Powder', {
         products: [{
             brand: '365', variant: 'Organic', size: 2.33, sizeUnit: u.ounce, organic: true,
@@ -4102,9 +6712,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard mayonnaise
-    // values, scaled up from a typical ~94 cal/tbsp to a full cup (16 tbsp), matching how
-    // this ingredient is actually consumed in the one recipe that uses it.
     mayonnaise: ingredientFactory('Mayonnaise', {
         products: [{
             brand: '365', variant: 'Organic Squeezable', size: 11.2, sizeUnit: u.fluidOunce, organic: true,
@@ -4125,9 +6732,6 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard plant-based
-    // Italian sausage values, scaled to the whole 10oz (283g) package (recipe consumes it as
-    // "1 bag").
     abbotPeaItalianSausage: ingredientFactory('Abbot\'s Plant-Based Italian Sausage', {
         products: [{
             brand: "Abbot's", size: 10, sizeUnit: u.ounce,
@@ -4145,6 +6749,13 @@ export const i = {
             nutrition: {
                 [u.unit.name]: { servings: 12, servingSize: 1, calories: 80, fat: 5, saturatedFat: 2, transFat: 0, cholesterol: 210, carbs: 0, sodium: 80, sugar: 0, protein: 7, fiber: 0 },
             },
+        },
+        {
+            brand: '365', variant: 'Organic Extra Large Brown Grade A (12 Count)', size: 12, sizeUnit: u.unit, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 6.29, link: 'https://www.amazon.com/dp/B074H5HG3G' }],
+            nutrition: {
+                [u.unit.name]: { servings: 12, servingSize: 1, calories: 80, fat: 5, saturatedFat: 2, transFat: 0, cholesterol: 210, carbs: 0, sodium: 80, sugar: 0, protein: 7, fiber: 0 },
+            },
         }],
     }),
 
@@ -4153,18 +6764,11 @@ export const i = {
             brand: '365', variant: 'Organic 4 Cheese Pasta Sauce', size: 25, sizeUnit: u.ounce, organic: true,
             listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/365-Everyday-Value-Organic-Cheese/dp/B074H66176' }],
             nutrition: {
-                // Recipe consumes this as "1 bag" (the whole 25oz jar) - label is 1/2 cup
-                // (118g), 6 servings/container, so these are the per-jar totals (per-serving × 6).
                 [u.bag.name]: { servings: 1, servingSize: 1, calories: 420, fat: 21, saturatedFat: 6, transFat: 0, cholesterol: 30, carbs: 48, sodium: 2460, sugar: 24, protein: 18, fiber: 12 },
             },
         }],
     }),
 
-    // No nutrition available yet - Amazon didn't expose a text nutrition table for this
-    // listing (baking soda is chemically invariant across brands, but serving-size
-    // conventions differ enough between labels that a real one is still needed here).
-    // Nutrition zeroed at the user's request - no text nutrition table was available for
-    // this listing, so this is a placeholder, not a real (scraped or measured) value.
     bakingSoda: ingredientFactory('Baking Soda', {
         products: [{
             brand: 'Arm & Hammer', size: 16, sizeUnit: u.ounce,
@@ -4185,8 +6789,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - the label is image-only on Amazon (typical
-    // for dried herbs), so this is a placeholder, not a real (scraped or measured) value.
     parsleyFlakes: ingredientFactory('Parsley Flakes', {
         products: [{
             brand: '365', variant: 'Organic Parsley', size: 0.24, sizeUnit: u.ounce, organic: true,
@@ -4217,8 +6819,6 @@ export const i = {
         },
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard onion values,
-    // per 1 tbsp minced (~10g), matching how this ingredient is actually used in recipes.
     whiteOnion: ingredientFactory('White Onion', {
         products: [{
             brand: 'Organic', size: 1, sizeUnit: u.unit,
@@ -4229,8 +6829,6 @@ export const i = {
         }],
     }),
 
-    // Nutrition zeroed at the user's request - Amazon's label for these listings is
-    // image-only, so this is a placeholder, not a real (scraped or measured) value.
     blackPepper: ingredientFactory('Black Pepper', {
         products: [{
             brand: '365', variant: 'Organic Ground (1.8 oz)', size: 1.8, sizeUnit: u.ounce, organic: true,
@@ -4256,7 +6854,6 @@ export const i = {
             brand: '365', variant: 'Organic Asian Inspired (12 oz)', listings: [{ store: stores.wholeFoods, price: 5.99, link: 'https://www.amazon.com/dp/B07B67Y9MH' }], size: 1, sizeUnit: u.unit,
         }],
         nutrition: {
-            // per whole bag (2 × 1-cup servings): 170 cal × 2, estimated fat/carbs from ingredients
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 340, fat: 18, saturatedFat: 2, transFat: 0, cholesterol: 0, carbs: 28, sodium: 780, sugar: 12, protein: 6, fiber: 6 },
         },
     }),
@@ -4267,8 +6864,8 @@ export const i = {
             listings: [{ store: stores.wholeFoods, price: 7.99, link: 'https://www.wholefoodsmarket.com/grocery/product/blue-zones-blue-zones-kitchen-basil-pesto-veggie-bowl-8-5-ounce-b0f24t4vqj' }],
         }],
         nutrition: {
-            // 1 bowl (8.5 oz) = 1 serving, per the product label
-            [u.unit.name]: { servings: 1, servingSize: 1, calories: 320, fat: 21, saturatedFat: 2.5, transFat: 0, cholesterol: 0, carbs: 27, sodium: 550, sugar: 3, protein: 9, fiber: 7 },
+            // 1 bowl (8.5 oz) = 1 serving, per the product label. Label micronutrients: calcium 80 mg, iron 2.6 mg, potassium 540 mg.
+            [u.unit.name]: { servings: 1, servingSize: 1, calories: 320, fat: 21, saturatedFat: 2.5, transFat: 0, cholesterol: 0, carbs: 27, sodium: 550, sugar: 3, protein: 9, fiber: 7, calcium: 80, iron: 2.6, potassium: 540 },
         },
     }),
 
@@ -4277,10 +6874,20 @@ export const i = {
             brand: '365', variant: 'Organic Shredded (10 oz)', listings: [{ store: stores.wholeFoods, price: 2.99, link: 'https://www.amazon.com/dp/B078J1FS9V' }], size: 10, sizeUnit: u.ounce,
         }, {
             brand: 'CAL ORGANIC', variant: 'Organic Whole (16 oz)', listings: [{ store: stores.wholeFoods, price: 1.79, link: 'https://www.amazon.com/dp/B00E3JELZ4' }], size: 16, sizeUnit: u.ounce, organic: true,
+        },
+        {
+            brand: 'Whole Foods Market', variant: 'Organic Whole Carrots (32 oz bag)', size: 32, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 3.29, link: 'https://www.amazon.com/dp/B07FY873SS' }],
+            nutrition: {
+                // USDA FDC 170393, Carrots, raw, scaled from per 100 g to 1 oz (28.3495 g). Folate is DFE.
+                [u.ounce.name]: { servings: 32, servingSize: 1, calories: 11.62, fat: 0.07, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 2.72, sodium: 19.56, sugar: 1.34, protein: 0.26, fiber: 0.79, potassium: 90.7184, magnesium: 3.4019, calcium: 9.3553, iron: 0.085, zinc: 0.068, copper: 0.0128, selenium: 0.0283, manganese: 0.0405, phosphorus: 9.9223, folate: 5.3864, thiamin: 0.0187, riboflavin: 0.0164, niacin: 0.2787, vitaminB6: 0.0391, vitaminA: 236.7, vitaminC: 1.6726, vitaminE: 0.1871, vitaminK1: 3.7421, choline: 2.4948 },
+            },
         }],
         nutrition: {
-            [u.cup.name]:  { servings: 1, servingSize: 1, calories: 52,  fat: 0,    saturatedFat: 0,   transFat: 0, cholesterol: 0, carbs: 12, sodium: 88, sugar: 6, protein: 1,   fiber: 3   },
-            [u.unit.name]: { servings: 5, servingSize: 1, calories: 32, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 54, sugar: 4, protein: 1, fiber: 2 },
+            // USDA FDC 170393, Carrots, raw. 1 cup chopped = 128 g. Folate is DFE.
+            [u.cup.name]:  { servings: 1, servingSize: 1, calories: 52,  fat: 0,    saturatedFat: 0,   transFat: 0, cholesterol: 0, carbs: 12, sodium: 88, sugar: 6, protein: 1,   fiber: 3, potassium: 409.6, magnesium: 15.36, calcium: 42.24, iron: 0.384, zinc: 0.3072, copper: 0.0576, selenium: 0.128, manganese: 0.183, phosphorus: 44.8, folate: 24.32, thiamin: 0.0845, riboflavin: 0.0742, niacin: 1.2582, vitaminB6: 0.1766, vitaminA: 1068.8, vitaminC: 7.552, vitaminE: 0.8448, vitaminK1: 16.896, choline: 11.264 },
+            // USDA FDC 170393, Carrots, raw, scaled from per 100 g to the existing 32 kcal unit serving (78.04878 g). Folate is DFE.
+            [u.unit.name]: { servings: 5, servingSize: 1, calories: 32, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 54, sugar: 4, protein: 1, fiber: 2, potassium: 249.7561, magnesium: 9.3659, calcium: 25.7561, iron: 0.2341, zinc: 0.1873, copper: 0.0351, selenium: 0.078, manganese: 0.1116, phosphorus: 27.3171, folate: 14.8293, thiamin: 0.0515, riboflavin: 0.0453, niacin: 0.7672, vitaminB6: 0.1077, vitaminA: 651.7073, vitaminC: 4.6049, vitaminE: 0.5151, vitaminK1: 10.3024, choline: 6.8683 },
         },
         conversions: {
             [u.cup.name]: { to: u.pound, factor: 0.24 },
@@ -4289,7 +6896,7 @@ export const i = {
 
     edamame: ingredientFactory('Shelled Edamame', {
         products: [{
-            brand: '365', variant: 'Organic Frozen Shelled', listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B074H6S8D8' }], size: 10, sizeUnit: u.ounce, packageUnit: u.bag,
+            brand: '365', variant: 'Organic Frozen Shelled (12 oz)', listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B074H6S8D8' }], size: 12, sizeUnit: u.ounce, packageUnit: u.bag,
         }],
         nutrition: {
             [u.cup.name]: { servings: 1, servingSize: 1, calories: 190, fat: 8, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 14, sodium: 9, sugar: 3, protein: 17, fiber: 8 },
@@ -4330,7 +6937,7 @@ export const i = {
             brand: '365', variant: 'Organic (12 oz)', listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B07FWN3244' }], size: 12, sizeUnit: u.ounce, packageUnit: u.bag,
         }],
         nutrition: {
-            // Label: ~4 servings per bag, serving size 1 cup (85g)
+            // Label.
             [u.cup.name]: { servings: 4, servingSize: 1, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 6, sodium: 30, sugar: 3, protein: 1, fiber: 2 },
         },
         conversions: {
@@ -4341,7 +6948,7 @@ export const i = {
 
     greenOnion: ingredientFactory('Green Onion', {
         products: [{
-            brand: 'Whole Foods Market', variant: 'Organic Scallions (1 Bunch)', listings: [{ store: stores.wholeFoods, price: 1.99, link: 'https://www.amazon.com/dp/B07883LXVL' }], size: 1, sizeUnit: u.bunch, packageUnit: u.bunch,
+            brand: 'Whole Foods Market', variant: 'Green Onions (Scallions), One Bunch', listings: [{ store: stores.wholeFoods, price: 1.99, link: 'https://www.amazon.com/dp/B002B9280S' }], size: 1, sizeUnit: u.bunch, packageUnit: u.bunch,
         }],
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 5, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1, sodium: 5, sugar: 0, protein: 0, fiber: 0 },
@@ -4352,8 +6959,16 @@ export const i = {
     }),
 
     almond: ingredientFactory('Almonds', {
+        products: [{
+            brand: '365', variant: 'Whole Raw Almonds (16 oz)', size: 16, sizeUnit: u.ounce,
+            listings: [
+                { store: stores.wholeFoods, price: 7.90, link: 'https://www.amazon.com/dp/B074VDBQNL' },
+                { store: stores.amazon, price: 7.50, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B074VDBQNL' },
+            ],
+        }],
         nutrition: {
-            [u.handful.name]: { servings: 1, servingSize: 1, calories: 164, fat: 14, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 6, sodium: 0, sugar: 1, protein: 6, fiber: 3 },
+            // USDA FDC 170567, Nuts, almonds. 1 oz (23 whole kernels) = 28.3495 g. Folate is DFE.
+            [u.handful.name]: { servings: 1, servingSize: 1, calories: 164, fat: 14, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 6, sodium: 0, sugar: 1, protein: 6, fiber: 3, potassium: 207.8, magnesium: 76.5436, calcium: 76.2602, iron: 1.0518, zinc: 0.8845, copper: 0.292, selenium: 1.1623, manganese: 0.618, phosphorus: 136.4, folate: 12.4738, thiamin: 0.0581, riboflavin: 0.3232, niacin: 1.0263, vitaminB6: 0.0388, vitaminE: 7.2575, choline: 14.7701 },
         },
         conversions: {
             [u.handful.name]: { to: u.ounce, factor: 1 },
@@ -4395,24 +7010,28 @@ export const i = {
             brand: 'SideDish', variant: 'Creamy Sesame (8 fl oz)', listings: [{ store: stores.wholeFoods, price: 6.53, link: 'https://www.amazon.com/dp/B0CR56SHBK' }], size: 8, sizeUnit: u.fluidOunce,
         }],
         nutrition: {
-            // Label: ~7 servings per container, serving size 2 tbsp (30g)
+            // Label.
             [u.tbsp.name]: { servings: 7, servingSize: 2, calories: 100, fat: 7, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 9, sodium: 330, sugar: 6, protein: 2, fiber: 1 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for cooked quinoa, per 1 cup (~185g).
     quinoa: ingredientFactory('Cooked Quinoa', {
         nutrition: {
             [u.cup.name]: { servings: 1, servingSize: 1, calories: 222, fat: 3.6, saturatedFat: 0.4, transFat: 0, cholesterol: 0, carbs: 39, sodium: 13, sugar: 1.6, protein: 8.1, fiber: 5.2 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for canned black beans, drained,
-    // per 1 cup. One 15 oz (425 g) can yields ~1.5 cups drained, which is how the recipe
-    // measures it.
     blackBean: ingredientFactory('Black Beans', {
+        products: [{
+            brand: '365', variant: 'Organic Black Beans (15 oz)', size: 15, sizeUnit: u.ounce, organic: true, packageUnit: u.can,
+            listings: [{ store: stores.wholeFoods, price: 1.39, link: 'https://www.amazon.com/dp/B074H6QVKY' }],
+        }, {
+            brand: '365', variant: 'Organic Unsalted Black Beans (13.4 oz)', size: 13.4, sizeUnit: u.ounce, organic: true, packageUnit: u.can,
+            listings: [{ store: stores.amazon, price: 1.31, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B074H55M1H' }],
+        }],
         nutrition: {
-            [u.cup.name]: { servings: 1, servingSize: 1, calories: 218, fat: 0.9, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 40, sodium: 460, sugar: 1, protein: 14.5, fiber: 16.6 },
+            // USDA FDC 175238, Beans, black, mature seeds, canned, low sodium. 1 cup = 240 g. Folate is DFE.
+            [u.cup.name]: { servings: 1, servingSize: 1, calories: 218, fat: 0.9, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 40, sodium: 460, sugar: 1, protein: 14.5, fiber: 16.6, potassium: 739.2, magnesium: 84, calcium: 84, iron: 4.56, zinc: 1.296, copper: 0.4608, selenium: 3.12, manganese: 0.5592, phosphorus: 259.2, folate: 146.4, thiamin: 0.336, riboflavin: 0.288, niacin: 1.488, vitaminB6: 0.132, vitaminC: 6.48, vitaminE: 1.488, vitaminK1: 5.52, choline: 55.68 },
         },
     }),
 
@@ -4421,10 +7040,14 @@ export const i = {
             [u.cup.name]: { to: u.ounce, factor: 13.4 / 1.5 },  // 13.4 oz per ~1.5 cups (3 × ½ cup servings)
         },
         products: [{
-            brand: '365', variant: 'Organic Unsalted (13.4 oz)', listings: [{ store: stores.wholeFoods, price: 1.59, link: 'https://www.amazon.com/dp/B074H5SRPW' }], size: 13.4, sizeUnit: u.ounce, packageUnit: u.can,
+            brand: '365', variant: 'Organic Unsalted (13.4 oz)', listings: [
+                { store: stores.wholeFoods, price: 1.38, link: 'https://www.amazon.com/dp/B074H5SRPW' },
+                { store: stores.amazon, price: 1.31, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B074H5SRPW' },
+            ], size: 13.4, sizeUnit: u.ounce, packageUnit: u.can,
         }],
         nutrition: {
-            [u.cup.name]: { servings: 1, servingSize: 1, calories: 220, fat: 4, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 36, sodium: 20, sugar: 2, protein: 12, fiber: 10 },
+            // USDA FDC 173801, Chickpeas, canned, drained, rinsed in tap water. 1 cup = 152 g. Folate is DFE. Choline is not reported.
+            [u.cup.name]: { servings: 1, servingSize: 1, calories: 220, fat: 4, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 36, sodium: 20, sugar: 2, protein: 12, fiber: 10, potassium: 165.7, magnesium: 36.48, calcium: 65.36, iron: 1.4896, zinc: 0.8968, copper: 0.38, selenium: 4.712, manganese: 1.216, phosphorus: 121.6, folate: 62.32, thiamin: 0.038, riboflavin: 0.0228, niacin: 0.19, vitaminB6: 0.1763, vitaminA: 1.52, vitaminC: 0.152, vitaminE: 0.4408, vitaminK1: 5.168 },
         },
     }),
 
@@ -4433,7 +7056,10 @@ export const i = {
             [u.cup.name]: { to: u.ounce, factor: 13.4 / 1.5 },  // 13.4 oz per 1.5 cups (3 × ½ cup servings)
         },
         products: [{
-            brand: '365', variant: 'Organic Unsalted (13.4 oz)', listings: [{ store: stores.wholeFoods, price: 1.59, link: 'https://www.amazon.com/dp/B074H5J2V7' }], size: 13.4, sizeUnit: u.ounce, packageUnit: u.can,
+            brand: '365', variant: 'Organic Unsalted (13.4 oz)',             listings: [{ store: stores.wholeFoods, price: 1.59, link: 'https://www.amazon.com/dp/B074H5J2V7' }], size: 13.4, sizeUnit: u.ounce, packageUnit: u.can,
+        }, {
+            // Subscribe & Save option is the salted can. Nutrition stays on the unsalted beans.
+            brand: '365', variant: 'Organic Cannellini, sea salt (15.5 oz)', listings: [{ store: stores.amazon, price: 1.42, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B074H54XM2' }], size: 15.5, sizeUnit: u.ounce, packageUnit: u.can,
         }],
         nutrition: {
             [u.cup.name]: { servings: 1, servingSize: 1, calories: 180, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 32, sodium: 10, sugar: 2, protein: 12, fiber: 12 },
@@ -4443,9 +7069,16 @@ export const i = {
     macadamiaNutMilk: ingredientFactory('Macadamia Nut Milk', {
         requiresDateLabel: true,
         products: [{
-            brand: 'Milkadamia', variant: 'Unsweetened', listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B01JH2O854', price: 6.19 }], size: 32, sizeUnit: u.fluidOunce,
+            brand: 'Milkadamia', variant: 'Unsweetened', listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B01JZ0BY8C', price: 6.19 }], size: 32, sizeUnit: u.fluidOunce,
             nutrition: {
-                [u.cup.name]: { servings: 4, servingSize: 1, calories: 50, fat: 5, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 1, sodium: 75, sugar: 0, protein: 1, fiber: 0 },
+                // Label, 8 fl oz (240 ml): 40 kcal, 3.5 g fat, 0.5 g saturated fat, 100 mg sodium, 0.99 g carbs, 0 g fiber, 0 g sugar, 1 g protein, 390 mg calcium, 0.1 mg iron.
+                [u.cup.name]: { servings: 4, servingSize: 1, calories: 40, fat: 3.5, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 0.99, sodium: 100, sugar: 0, protein: 1, fiber: 0, calcium: 390, iron: 0.1 },
+            },
+        }, {
+            brand: 'Milkadamia', variant: 'Unsweetened 6-pack, 32 oz each', listings: [{ store: stores.amazon, link: 'https://www.amazon.com/dp/B01JZ0BY8C', price: 29.34, subscribeAndSave: true }], size: 192, sizeUnit: u.fluidOunce,
+            nutrition: {
+                // Same label as the 32 oz carton.
+                [u.cup.name]: { servings: 4, servingSize: 1, calories: 40, fat: 3.5, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 0.99, sodium: 100, sugar: 0, protein: 1, fiber: 0, calcium: 390, iron: 0.1 },
             },
         }],
     }),
@@ -4460,14 +7093,15 @@ export const i = {
             {
                 brand: '365', variant: 'Organic Raw', listings: [{ store: stores.wholeFoods, link: 'https://www.wholefoodsmarket.com/product/365-by-whole-foods-market-organic-macadamia-nuts-8-oz-b086hk83yf', price: 10.79 }], size: 8, sizeUnit: u.ounce, organic: true,
                 nutrition: {
-                    [u.cup.name]: { servings: 1, servingSize: 1, calories: 960, fat: 95, saturatedFat: 15, transFat: 0, cholesterol: 0, carbs: 18, sodium: 7, sugar: 6, protein: 11, fiber: 9 },
+                    // USDA FDC 170178, Nuts, macadamia nuts, raw. 1 cup = 134 g. Folate is DFE. Vitamin K and choline are not reported.
+                    [u.cup.name]: { servings: 1, servingSize: 1, calories: 960, fat: 95, saturatedFat: 15, transFat: 0, cholesterol: 0, carbs: 18, sodium: 7, sugar: 6, protein: 11, fiber: 9, potassium: 493.1, magnesium: 174.2, calcium: 113.9, iron: 4.9446, zinc: 1.742, copper: 1.013, selenium: 4.824, manganese: 5.5342, phosphorus: 251.9, folate: 14.74, thiamin: 1.608, riboflavin: 0.2171, niacin: 3.3098, vitaminB6: 0.3685, vitaminC: 1.608, vitaminE: 0.7236 },
                 },
             },
             {
-                brand: 'Blueprint', variant: 'Raw', listings: [{ store: stores.amazon, link: 'https://www.amazon.com/Blueprint-Bryan-Johnson-Macadamia-Nuts/dp/B0DNGJFBS1', price: 12 }], size: 4, sizeUnit: u.ounce, organic: false,
+                brand: 'Blueprint', variant: 'Raw Macadamia Nuts (4 oz)', listings: [{ store: stores.amazon, link: 'https://www.amazon.com/dp/B0DNGJFBS1', price: 12 }], size: 4, sizeUnit: u.ounce, organic: false,
                 nutrition: {
-                    // Label: 1 oz (28g) serving = 210 cal etc; scaled ×4 to a per-cup value (1 cup ≈ 4 oz, per the ingredient's conversion factor above)
-                    [u.cup.name]: { servings: 1, servingSize: 1, calories: 840, fat: 88, saturatedFat: 16, transFat: 0, cholesterol: 0, carbs: 16, sodium: 8, sugar: 4, protein: 8, fiber: 12 },
+                    // Label macros. USDA FDC 170178, Nuts, macadamia nuts, raw, scaled from per 100 g to 1 cup (4 oz = 113.398 g). Folate is DFE. Vitamin K and choline are not reported.
+                    [u.cup.name]: { servings: 1, servingSize: 1, calories: 840, fat: 88, saturatedFat: 16, transFat: 0, cholesterol: 0, carbs: 16, sodium: 8, sugar: 4, protein: 8, fiber: 12, potassium: 417.3046, magnesium: 147.4174, calcium: 96.3883, iron: 4.1844, zinc: 1.4742, copper: 0.8573, selenium: 4.0823, manganese: 4.6833, phosphorus: 213.1882, folate: 12.4738, thiamin: 1.3608, riboflavin: 0.1837, niacin: 2.8009, vitaminB6: 0.3118, vitaminC: 1.3608, vitaminE: 0.6123 },
                 },
             },
         ],
@@ -4475,7 +7109,18 @@ export const i = {
 
     cocoaNibs: ingredientFactory('Cocoa Nibs', {
         products: [{
-            brand: 'Navitas', variant: 'Organic Raw',
+            // Viva label, 3 tbsp (30 g): 190 kcal, 16 g fat, 9 g sat fat, 5 mg sodium, 9 g carbs, 8 g fiber, 1 g sugar, 4 g protein. 3 tbsp = 9 tsp.
+            brand: 'Viva Naturals', variant: 'Organic Cacao Nibs (16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+            listings: [
+                { store: stores.amazon, price: 20.99, link: 'https://www.amazon.com/dp/B00MGW81YM' },
+                { store: stores.amazon, price: 18.89, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B00MGW81YM' },
+            ],
+            nutrition: {
+                [u.tsp.name]: { servings: 1, servingSize: 1, calories: 190 / 9, fat: 16 / 9, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 1, sodium: 5 / 9, sugar: 1 / 9, protein: 4 / 9, fiber: 8 / 9 },
+            },
+        }, {
+            brand: 'Navitas', variant: 'Organics Cacao Nibs (8 oz)', size: 8, sizeUnit: u.ounce,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B000OQ4A3S' }],
             nutrition: {
                 [u.tsp.name]: { servings: 1, servingSize: 1, calories: 20, fat: 1.5, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 0, sugar: 0, protein: 0.3, fiber: 1 },
             },
@@ -4484,7 +7129,11 @@ export const i = {
 
     chiaSeed: ingredientFactory('Chia Seed', {
         products: [{
-            brand: '365', variant: 'Organic Black', listings: [{ store: stores.wholeFoods }],
+            brand: '365', variant: 'Organic Black Chia (15 oz)', size: 15, sizeUnit: u.ounce, organic: true,
+            listings: [
+                { store: stores.wholeFoods, price: 9.49, link: 'https://www.amazon.com/dp/B074HJF6KM' },
+                { store: stores.amazon, price: 9.02, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B074HJF6KM' },
+            ],
             nutrition: {
                 [u.tsp.name]: { servings: 1, servingSize: 1, calories: 19, fat: 1, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 0, sugar: 0, protein: 1, fiber: 2 },
             },
@@ -4493,27 +7142,38 @@ export const i = {
 
     hempSeed: ingredientFactory('Hemp Seed', {
         products: [{
-            brand: 'Manitoba Harvest', variant: 'Hemp Hearts', listings: [{ store: stores.wholeFoods }],
+            brand: '365', variant: 'Organic Hulled Hemp Seed (12 oz)', size: 12, sizeUnit: u.ounce, organic: true,
+            listings: [
+                { store: stores.wholeFoods, price: 12.28, link: 'https://www.amazon.com/dp/B07MCLHNPQ' },
+                { store: stores.amazon, price: 11.67, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B07MCLHNPQ' },
+            ],
             nutrition: {
-                [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 55, fat: 4, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 1, sodium: 0, sugar: 0.5, protein: 3.3, fiber: 0 },
+                // USDA FDC 170148, Seeds, hemp seed, hulled. 3 tbsp = 30 g. Folate is DFE. Selenium, vitamin K, and choline are not reported.
+                [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 55, fat: 4, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 1, sodium: 0, sugar: 0.5, protein: 3.3, fiber: 0, potassium: 120, magnesium: 70, calcium: 7, iron: 0.795, zinc: 0.99, copper: 0.16, manganese: 0.76, phosphorus: 165, folate: 11, thiamin: 0.128, riboflavin: 0.0285, niacin: 0.92, vitaminB6: 0.06, vitaminA: 0.1, vitaminC: 0.05, vitaminE: 0.08 },
             },
         }],
     }),
 
     antiOxidantBerryBlend: ingredientFactory('Antioxidant Berry Blend', {
+        conversions: {
+            // Label, 1 cup (140 g).
+            [u.cup.name]: { to: u.gram, factor: 140 },
+            [u.gram.name]: { to: u.cup, factor: 1 / 140 },
+        },
         products: [{
-            brand: '365', variant: 'Organic Antioxidant Fruit Blend (frozen)', listings: [{ store: stores.wholeFoods }],
-            size: 16, sizeUnit: u.ounce, organic: true,
+            brand: '365', variant: 'Organic Berry Blend (frozen, 10 oz)', listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B074H57SMX' }],
+            size: 10, sizeUnit: u.ounce, organic: true,
             nutrition: {
-                [u.cup.name]: { servings: 4, servingSize: 1, calories: 70, fat: 0.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 17, sodium: 0, sugar: 13, protein: 1, fiber: 4 },
+                // Label, 1 cup (140 g): 70 kcal, 0.5 g fat, 0 g saturated fat, 0 mg sodium, 17 g carbs, 5 g fiber, 11 g sugar, 0.99 g protein, 22 mg vitamin C, 20 mg calcium, 0.8 mg iron.
+                [u.cup.name]: { servings: 4, servingSize: 1, calories: 70, fat: 0.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 17, sodium: 0, sugar: 11, protein: 0.99, fiber: 5, vitaminC: 22, calcium: 20, iron: 0.8 },
             },
         }],
     }),
 
     vanillaExtract: ingredientFactory('Vanilla Extract', {
         products: [{
-            brand: '365', variant: 'Organic Vanilla Extract', listings: [{ store: stores.wholeFoods, price: 8.79, link: 'https://www.amazon.com/365-Everyday-Value-Organic-Vanilla/dp/B074VBL8R9' }],
-            nutrition: { [u.fluidOunce.name]: { servings: 2, servingSize: 2, calories: 0, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 } }, size: 2, sizeUnit: u.fluidOunce, organic: true,
+            brand: 'Frontier Co-op', variant: 'Organic Pure Vanilla Extract (4 fl oz)', listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B00JRCCXRU' }],
+            nutrition: { [u.fluidOunce.name]: { servings: 2, servingSize: 2, calories: 0, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 } }, size: 4, sizeUnit: u.fluidOunce, organic: true,
         }],
     }),
 
@@ -4528,32 +7188,45 @@ export const i = {
         conversions: {
             [u.unit.name]: { to: u.cup, factor: 1/15 },  // ~15 dark cherries per cup
             [u.cup.name]:  { to: u.ounce, factor: 5 },   // 1 cup dark cherries ≈ 5 oz
+            [u.gram.name]: { to: u.cup, factor: 1 / 140 }, // Label, 1 cup (140 g)
         },
         products: [{
-            brand: '365', variant: 'Organic Sweet Dark Cherries (frozen)', listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B074H57SNZ', price: 4.29 }], size: 10, sizeUnit: u.ounce,
+            brand: '365', variant: 'Dark Sweet Cherries (frozen, 16 oz)', listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B074H67KX7', price: 4.29 }], size: 16, sizeUnit: u.ounce,
             organic: true,
             nutrition: {
-                [u.cup.name]: { servings: 2, servingSize: 1, calories: 90, fat: 0.3, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 23, sodium: 0, sugar: 18, protein: 1, fiber: 3 },
+                // Label, 1 cup (140 g): 90 kcal, 0 g fat, 0 mg sodium, 22 g carbs, 3 g fiber, 18 g sugar, 1 g protein, 10 mg vitamin C, 20 mg calcium, 0.5 mg iron.
+                [u.cup.name]: { servings: 2, servingSize: 1, calories: 90, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 22, sodium: 0, sugar: 18, protein: 1, fiber: 3, vitaminC: 10, calcium: 20, iron: 0.5 },
             },
         }],
     }),
 
     celery: ingredientFactory('Celery', {
+        products: [{
+            brand: 'Whole Foods Market', variant: 'Celery, 1 Each', size: 1, sizeUnit: u.unit,
+            listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B000NSKB80' }],
+            nutrition: {
+                [u.cup.name]: { servings: 6, servingSize: 0.5, calories: 8, fat: 0.09, saturatedFat: 0.02, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 40, sugar: 0.677, protein: 0.35, fiber: 0.81 },
+            },
+        }],
         nutrition: { [u.unit.name]: { servings: 1, servingSize: 1, calories: 6, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 32, sugar: 1, protein: 0.3, fiber: 1 } },
         conversions: {
-            // 1 medium stalk chopped ≈ ½ cup (8 tbsp) - lets tbsp-measured amounts resolve nutrition.
             [u.tbsp.name]: { to: u.unit, factor: 0.125 },
+            [u.unit.name]: { to: u.cup, factor: 0.5 },
         },
     }),
 
     spinach: ingredientFactory('Spinach', {
         products: [{
-            brand: '365', variant: 'Organic Whole Leaf (Frozen, 16 oz)', listings: [{ store: stores.wholeFoods, price: 3.59, link: 'https://www.amazon.com/dp/B074H5Y441' }], size: 16, sizeUnit: u.ounce,
+            brand: '365', variant: 'Organic Chopped Spinach (Frozen, 16 oz)', listings: [{ store: stores.wholeFoods, price: 3.59, link: 'https://www.amazon.com/dp/B074H5XZTJ' }], size: 16, sizeUnit: u.ounce,
         }],
-        nutrition: { [u.ounce.name]: { servings: 1, servingSize: 1, calories: 7, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1, sodium: 24, sugar: 0.1, protein: 0.9, fiber: 1 } },
+        nutrition: {
+            // 365 Organic Chopped Spinach frozen label, 3/4 cup (85 g): 30 kcal, 0.5 g fat, 0 g saturated fat, 80 mg sodium, 4 g carbs, 3 g fiber, 0 g sugar, 3 g protein, 130 mg calcium, 1.7 mg iron. Scaled to 1 oz.
+            [u.ounce.name]: { servings: 1, servingSize: 1, calories: 10.0057, fat: 0.1668, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1.3341, sodium: 26.6819, sugar: 0, protein: 1.0006, fiber: 1.0006, calcium: 43.3581, iron: 0.567 },
+        },
         conversions: {
-            // Package label: 1 cup (100g) per serving → 100g / 28.3495 g/oz ≈ 3.53 oz/cup
-            [u.cup.name]: { to: u.ounce, factor: 3.53 },
+            // Label: 3/4 cup = 85 g, so 1 cup = 113.333 g = 3.9977 oz.
+            [u.cup.name]: { to: u.ounce, factor: 3.9977 },
+            [u.gram.name]: { to: u.cup, factor: 0.75 / 85 },
         },
     }),
 
@@ -4563,13 +7236,22 @@ export const i = {
         }],
         nutrition: { [u.ounce.name]: { servings: 1, servingSize: 1, calories: 8, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 11, sugar: 0.2, protein: 0.7, fiber: 1 } },
         conversions: {
-            // Package label: 1⅓ cup (85g) per serving → 85g / 1.333 cup / 28.3495 g/oz ≈ 2.25 oz/cup
+            // Label: 1⅓ cup = 85 g, so 1 cup = 63.75 g. The ounce factor stays the prior 2.25 oz/cup.
             [u.cup.name]: { to: u.ounce, factor: 2.25 },
+            [u.gram.name]: { to: u.cup, factor: (4 / 3) / 85 },
         },
     }),
 
     banana: ingredientFactory('Organic Banana', {
-        nutrition: { [u.unit.name]: { servings: 1, servingSize: 1, calories: 105, fat: 0.3, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 27, sodium: 1, sugar: 14, protein: 1.3, fiber: 3 } },
+        products: [{
+            brand: 'Organic', variant: 'Organic Banana (sold individually)', size: 1, sizeUnit: u.unit, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 0.23, link: 'https://www.amazon.com/dp/B0787Y4V6T' }],
+            nutrition: {
+                // USDA FDC 173944, Bananas, raw. 1 medium (7" to 7-7/8" long) = 118 g. Folate is DFE.
+                [u.unit.name]: { servings: 1, servingSize: 1, calories: 105.02, fat: 0.39, saturatedFat: 0.13, transFat: 0, cholesterol: 0, carbs: 26.95, sodium: 1.18, sugar: 14.43, protein: 1.29, fiber: 3.07, potassium: 422.4, magnesium: 31.86, calcium: 5.9, iron: 0.3068, zinc: 0.177, copper: 0.092, selenium: 1.18, manganese: 0.3186, phosphorus: 25.96, folate: 23.6, thiamin: 0.0366, riboflavin: 0.0861, niacin: 0.7847, vitaminB6: 0.4331, vitaminA: 3.54, vitaminC: 10.266, vitaminE: 0.118, vitaminK1: 0.59, choline: 11.564 },
+            },
+        }],
+        nutrition: { [u.unit.name]: { servings: 1, servingSize: 1, calories: 105, fat: 0.3, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 27, sodium: 1, sugar: 14, protein: 1.3, fiber: 3, potassium: 422.4, magnesium: 31.86, calcium: 5.9, iron: 0.3068, zinc: 0.177, copper: 0.092, selenium: 1.18, manganese: 0.3186, phosphorus: 25.96, folate: 23.6, thiamin: 0.0366, riboflavin: 0.0861, niacin: 0.7847, vitaminB6: 0.4331, vitaminA: 3.54, vitaminC: 10.266, vitaminE: 0.118, vitaminK1: 0.59, choline: 11.564 } },
     }),
 
     peanutButter: ingredientFactory('Peanut Butter', {
@@ -4625,17 +7307,35 @@ export const i = {
         },
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - standard black brewed
-    // coffee per USDA data, brand-agnostic since cold brew is commonly home-brewed.
     coldBrewCoffee: ingredientFactory('Cold Brew Coffee', {
+        products: [{
+            brand: 'Pop & Bottle', variant: 'Cold Brew Light Roast Unsweet Black, Organic (50 fl oz)', size: 50, sizeUnit: u.fluidOunce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 7.49, link: 'https://www.amazon.com/dp/B0G1TMHF6N' }],
+            nutrition: {
+                [u.fluidOunce.name]: { servings: 4.17, servingSize: 12, calories: 10, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 2, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
+            },
+        }],
         nutrition: {
             [u.fluidOunce.name]: { servings: 1, servingSize: 8, calories: 5, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 5, sugar: 0, protein: 1, fiber: 0 },
         },
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - standard flavored
-    // liquid coffee creamer (e.g. French Vanilla style) per tablespoon serving.
+    // Typical nutrition.
     coffeeCreamer: ingredientFactory('Coffee Creamer', {
+        products: [{
+            brand: 'Chobani', variant: 'Sweet Cream (24 fl oz)', size: 24, sizeUnit: u.fluidOunce,
+            listings: [{ store: stores.wholeFoods, price: 4.72, link: 'https://www.amazon.com/dp/B07Z191DQ6' }],
+            nutrition: {
+                [u.tbsp.name]: { servings: 47, servingSize: 1, calories: 35, fat: 1.5, saturatedFat: 1, transFat: 0, cholesterol: 5, carbs: 5, sodium: 10, sugar: 5, protein: 0, fiber: 0 },
+            },
+        },
+        {
+            brand: 'Chobani', variant: 'Caramel Macchiato (24 fl oz)', size: 24, sizeUnit: u.fluidOunce,
+            listings: [{ store: stores.wholeFoods, price: 4.72, link: 'https://www.amazon.com/dp/B0D79Q7HMB' }],
+            nutrition: {
+                [u.tbsp.name]: { servings: 48, servingSize: 1, calories: 35, fat: 1.5, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 5, sodium: 5, sugar: 5, protein: 0, fiber: 0 },
+            },
+        }],
         nutrition: {
             [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 35, fat: 1.5, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 5, sodium: 5, sugar: 5, protein: 0, fiber: 0 },
         },
@@ -4674,9 +7374,13 @@ export const i = {
             [u.gram.name]: { to: u.cup, factor: 1/180 },  // 45g = ¼ cup dry, per nutrition label
         },
         products: [{
-            brand: '365', variant: 'Organic, Black, dry', listings: [{ store: stores.wholeFoods, price: 3.29, link: 'https://www.amazon.com/dp/B084NHD2R9' }], size: 16, sizeUnit: u.ounce, organic: true,
+            brand: '365', variant: 'Organic, Black, dry', listings: [
+                { store: stores.wholeFoods, price: 3.29, link: 'https://www.amazon.com/dp/B084NHD2R9' },
+                { store: stores.amazon, price: 3.29, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B084NHD2R9' },
+            ], size: 16, sizeUnit: u.ounce, organic: true,
             nutrition: {
-                [u.cup.name]: { servings: 11, servingSize: 1, calories: 600, fat: 2, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 106, sodium: 0, sugar: 4, protein: 44, fiber: 20 },
+                // USDA FDC 172420, Lentils, raw, scaled from per 100 g to 1 cup dry (180 g, per the 45 g = 1/4 cup conversion). Folate is DFE.
+                [u.cup.name]: { servings: 11, servingSize: 1, calories: 600, fat: 2, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 106, sodium: 0, sugar: 4, protein: 44, fiber: 20, potassium: 1218.6, magnesium: 84.6, calcium: 63, iron: 11.718, zinc: 5.886, copper: 1.3572, selenium: 0.18, manganese: 2.502, phosphorus: 505.8, folate: 862.2, thiamin: 1.5714, riboflavin: 0.3798, niacin: 4.68, vitaminB6: 0.972, vitaminA: 3.6, vitaminC: 8.1, vitaminE: 0.882, vitaminK1: 9, choline: 173.5 },
             },
         }],
     }),
@@ -4687,10 +7391,14 @@ export const i = {
             [u.shot.name]: { to: u.fluidOunce, factor: 1 },  // 1 shot = 1 fl oz
         },
         products: [{
-            brand: 'Blueprint', variant: 'Snake Oil (High Polyphenol EVOO)', listings: [{ store: stores.amazon, price: 35, link: 'https://www.amazon.com/Blueprint-Bryan-Johnson-Olive-Oil/dp/B0F1P5SR2M' }],
-            size: 25, sizeUnit: u.fluidOunce,
+            brand: 'Blueprint', variant: 'Snake Oil (High Polyphenol EVOO, 2x750 ml)', listings: [
+                { store: stores.amazon, price: 70, link: 'https://www.amazon.com/dp/B0F1P5SR2M' },
+                { store: stores.amazon, price: 66.50, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B0F1P5SR2M' },
+            ],
+            size: 50.721, sizeUnit: u.fluidOunce,
             nutrition: {
-                [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 120, fat: 14, saturatedFat: 2, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
+                // USDA FDC 171413, Oil, olive, salad or cooking. 1 tablespoon = 13.5 g. Folate is DFE.
+                [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 120, fat: 14, saturatedFat: 2, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0, potassium: 0.135, calcium: 0.135, iron: 0.0756, vitaminE: 1.944, vitaminK1: 8.127, choline: 0.0405 },
             },
         }],
     }),
@@ -4700,7 +7408,7 @@ export const i = {
             brand: 'Blueprint', variant: 'Chocolate (30 servings)', listings: [{ store: stores.amazon, price: 94, link: 'https://www.amazon.com/Blueprint-Bryan-Johnson-Longevity-Protein/dp/B0DNGJRLQF' }],
             size: 30, sizeUnit: u.unit,
             nutrition: {
-                [u.unit.name]: { servings: 1, servingSize: 1, calories: 200, fat: 5, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 13, sodium: 200, sugar: 0, protein: 26, fiber: 1 },
+                [u.unit.name]: { servings: 1, servingSize: 1, calories: 200, fat: 5, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 13, sodium: 200, sugar: 0, protein: 26, fiber: 1, calcium: 180, iron: 7.3, potassium: 190, thiamin: 0.02, niacin: 0.2, phosphorus: 420, magnesium: 45, zinc: 0.7, copper: 0.02, manganese: 0.25 },
             },
         }],
     }),
@@ -4710,18 +7418,19 @@ export const i = {
             brand: 'Blueprint', variant: 'Macadamia + Walnut + Blueberry', listings: [{ store: stores.amazon, price: 37, discount: { subscribeAndSave10: true }, link: 'https://www.amazon.com/Blueprint-Bryan-Johnson-Blueberry-Nut/dp/B0D3FZ29RJ' }], size: 30, sizeUnit: u.unit,
             nutrition: {
                 // Per 1 scoop (15g), 30 servings per container
-                [u.unit.name]: { servings: 30, servingSize: 1, calories: 70, fat: 4.5, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 8, sodium: 0, sugar: 5, protein: 1, fiber: 2 },
+                [u.unit.name]: { servings: 30, servingSize: 1, calories: 70, fat: 4.5, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 8, sodium: 0, sugar: 5, protein: 1, fiber: 2, calcium: 10, iron: 0.6, potassium: 90 },
             },
         }],
     }),
 
     longevityMix: ingredientFactory('Longevity Mix', {
         products: [{
-            brand: 'Blueprint', variant: 'Blood Orange (30 servings)', listings: [{ store: stores.amazon, price: 49, link: 'https://www.amazon.com/dp/B0D3GBRNSX', discount: { subscribeAndSave10: true } }], size: 30, sizeUnit: u.unit,
+            brand: 'Blueprint', variant: 'Blood Orange', listings: [{ store: stores.amazon, price: 49, link: 'https://www.amazon.com/dp/B0D3GBRNSX', discount: { subscribeAndSave10: true } }], size: 30, sizeUnit: u.unit,
+            nutrition: { unit: { ...scoop(10, 3).unit, ...LONGEVITY_MIX_MICROS } },
+        }, {
+            brand: 'Blueprint', variant: 'Raspberry',
+            nutrition: { unit: { ...scoop(10, 0).unit, ...LONGEVITY_MIX_MICROS } },
         }],
-        nutrition: {
-            [u.unit.name]: { servings: 30, servingSize: 1, calories: 10, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
-        },
     }),
 
     collagenPowder: ingredientFactory('Collagen Peptides', {
@@ -4729,7 +7438,7 @@ export const i = {
             brand: 'Blueprint', variant: 'Hydrolyzed Type I, II & III (30 servings)', listings: [{ store: stores.amazon, price: 45, link: 'https://www.amazon.com/dp/B0DV1PQDWH', discount: { subscribeAndSave10: true } }], size: 30, sizeUnit: u.unit,
         }],
         nutrition: {
-            [u.unit.name]: { servings: 30, servingSize: 1, calories: 80, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 20, fiber: 0 },
+            [u.unit.name]: { servings: 30, servingSize: 1, calories: 80, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 20, fiber: 0, collagenCartilage: 40, undenaturedTypeII: 10 },
         },
     }),
 
@@ -4738,12 +7447,11 @@ export const i = {
             brand: 'Blueprint', variant: 'Unflavored (100 servings)', listings: [{ store: stores.amazon, price: 40, link: 'https://www.amazon.com/dp/B0DQLW13S2', discount: { subscribeAndSave10: true } }], size: 100, sizeUnit: u.unit,
         }],
         nutrition: {
-            [u.unit.name]: { servings: 100, servingSize: 1, calories: 0, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
+            [u.unit.name]: { servings: 100, servingSize: 1, calories: 0, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0, creatineMg: 5000 },
         },
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard honey values,
-    // per 1 tsp (~7g). Link is also currently dead ("Page Not Found") - needs a fresh one.
+    // Typical nutrition.
     manukaHoney: ingredientFactory('Manuka Honey', {
         products: [{
             brand: 'Blueprint', variant: 'Manuka Honey', listings: [{ store: stores.amazon, link: 'https://www.amazon.com/dp/B0DQLSXYZ' }],
@@ -4780,10 +7488,12 @@ export const i = {
         ],
     }),
 
-    // Generic/typical nutrition (not from this listing's own label) - standard raw boneless
-    // skinless chicken thigh values, per 1 lb (453.6g).
+    // Typical nutrition.
     chickenThigh: ingredientFactory('Chicken Thighs (Boneless Skinless)', {
         isMeatProduct: true,
+        conversions: {
+            [u.unit.name]: { to: u.pound, factor: 0.25 }, // 4 oz typical boneless skinless thigh; label is per pound
+        },
         products: [{
             brand: '365', variant: 'Organic Boneless Skinless (1.5 lb)', listings: [{ store: stores.wholeFoods, price: 9.99, link: 'https://www.amazon.com/dp/B07813VZHR' }], size: 1.5, sizeUnit: u.pound,
             nutrition: {
@@ -4792,68 +7502,83 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - dried chile de árbol
-    // pods are essentially never sold with a per-pod nutrition label, so this estimates a
-    // single ~1g dried pod from generic dried-chile USDA values.
+    // Typical nutrition.
     chileDeArbol: ingredientFactory('Chile de Árbol (Dried)', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 3, fat: 0.1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.5, sodium: 1, sugar: 0.1, protein: 0.1, fiber: 0.2 },
         },
     }),
 
-    // Generic/typical nutrition - chile pequín and chiltepín are used interchangeably here;
-    // pods are tiny (~0.3g dried), so values are near-negligible per pod.
+    // Typical nutrition.
     chilePequin: ingredientFactory('Chile Pequín / Chiltepín (Dried)', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 1, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.2, sodium: 0, sugar: 0, protein: 0, fiber: 0.1 },
         },
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - standard USDA values
-    // for one medium red bell pepper (~119g).
+    // Typical nutrition.
     redBellPepper: ingredientFactory('Red Bell Pepper', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 31, fat: 0.3, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7.3, sodium: 3, sugar: 5, protein: 1.2, fiber: 2.5 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for one raw garlic clove (~3g).
+    // Typical nutrition.
     garlicClove: ingredientFactory('Garlic Clove', {
+        products: [{
+            brand: 'Organic', variant: 'Organic Garlic', size: 1, sizeUnit: u.unit, organic: true,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B0GX7BPT1B' }],
+        }],
         nutrition: {
-            [u.unit.name]: { servings: 1, servingSize: 1, calories: 4, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1, sodium: 0.5, sugar: 0, protein: 0.2, fiber: 0.1 },
+            // USDA FDC 169230, Garlic, raw. 1 clove = 3 g. Folate is DFE.
+            [u.unit.name]: { servings: 1, servingSize: 1, calories: 4, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1, sodium: 0.5, sugar: 0, protein: 0.2, fiber: 0.1, potassium: 12.03, magnesium: 0.75, calcium: 5.43, iron: 0.051, zinc: 0.0348, copper: 0.009, selenium: 0.426, manganese: 0.0501, phosphorus: 4.59, folate: 0.09, thiamin: 0.006, riboflavin: 0.0033, niacin: 0.021, vitaminB6: 0.0372, vitaminC: 0.936, vitaminE: 0.0024, vitaminK1: 0.051, choline: 0.696 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for fresh cilantro, per 1 tbsp chopped (~1g).
+    // Typical nutrition.
     cilantro: ingredientFactory('Fresh Cilantro', {
+        products: [{
+            brand: 'Nature\'s Reward', variant: 'Fresh Cilantro (1 bunch)', size: 1, sizeUnit: u.bunch,
+            listings: [{ store: stores.wholeFoods, price: 0.89, link: 'https://www.amazon.com/dp/B08731HWZV' }],
+            nutrition: {
+                [u.cup.name]: { servings: 1, servingSize: 1.5, calories: 20, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3, sodium: 15, sugar: 2, protein: 1, fiber: 1 },
+            },
+        }],
         nutrition: {
             [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 1, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.1, sodium: 0, sugar: 0, protein: 0, fiber: 0.1 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for ground cumin, per 1 tsp (~2.1g).
+    // Typical nutrition.
     cumin: ingredientFactory('Ground Cumin', {
+        products: [{
+            brand: '365', variant: 'Organic Ground Cumin (1.59 oz)', size: 1.59, sizeUnit: u.ounce, organic: true,
+            listings: [
+                { store: stores.wholeFoods, price: 3.58, link: 'https://www.amazon.com/dp/B074H5LWBG' },
+                { store: stores.amazon, price: 3.40, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B074H5LWBG' },
+            ],
+        }],
         nutrition: {
-            [u.tsp.name]: { servings: 1, servingSize: 1, calories: 8, fat: 0.5, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 0.9, sodium: 4, sugar: 0.1, protein: 0.4, fiber: 0.2 },
+            // USDA FDC 170923, Spices, cumin seed. SR Legacy has no separate ground-cumin record; this is the cumin spice entry, and its portions are listed as whole. 1 tsp = 2.1 g. Folate is DFE.
+            [u.tsp.name]: { servings: 1, servingSize: 1, calories: 8, fat: 0.5, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 0.9, sodium: 4, sugar: 0.1, protein: 0.4, fiber: 0.2, potassium: 37.59, magnesium: 7.686, calcium: 19.551, iron: 1.3944, zinc: 0.1008, copper: 0.0182, selenium: 0.1092, manganese: 0.0699, phosphorus: 10.479, folate: 0.21, thiamin: 0.0132, riboflavin: 0.0069, niacin: 0.0962, vitaminB6: 0.0091, vitaminA: 1.344, vitaminC: 0.1617, vitaminE: 0.0699, vitaminK1: 0.1134, choline: 0.5187 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for ground coriander, per 1 tsp (~1.8g).
+    // Typical nutrition.
     coriander: ingredientFactory('Ground Coriander', {
         nutrition: {
             [u.tsp.name]: { servings: 1, servingSize: 1, calories: 5, fat: 0.3, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1, sodium: 1, sugar: 0.1, protein: 0.2, fiber: 0.5 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for chili powder, per 1 tsp (~2.7g).
+    // Typical nutrition.
     chiliPowder: ingredientFactory('Chili Powder', {
         nutrition: {
             [u.tsp.name]: { servings: 1, servingSize: 1, calories: 8, fat: 0.4, saturatedFat: 0.1, transFat: 0, cholesterol: 0, carbs: 1.4, sodium: 26, sugar: 0.2, protein: 0.4, fiber: 0.9 },
         },
     }),
 
-    // From the product label: per 1 burger (71g); 4 burgers per 10 oz box. Sold as a
-    // countable frozen patty, so the recipe measures it by the unit and the box counts as 4.
+    // Product label.
     drPraegersCrunchyCauliflowerBurger: ingredientFactory("Dr. Praeger's Crunchy Cauliflower Burger", {
         products: [{
             brand: "Dr. Praeger's", variant: 'Crunchy Cauliflower Veggie Burgers (4 Count, 10 oz)',
@@ -4867,27 +7592,27 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for yellow mustard, per 1 tsp (~5g).
+    // Typical nutrition.
     mustard: ingredientFactory('Yellow Mustard', {
         nutrition: {
             [u.tsp.name]: { servings: 1, servingSize: 1, calories: 3, fat: 0.2, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.4, sodium: 55, sugar: 0.1, protein: 0.2, fiber: 0.1 },
         },
     }),
 
-    // Generic/typical nutrition - a standard white hamburger bun (~50g).
+    // Typical nutrition.
     hamburgerBun: ingredientFactory('Hamburger Bun', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 120, fat: 2, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 21, sodium: 206, sugar: 3, protein: 4, fiber: 1 },
         },
     }),
 
-    // Generic/typical nutrition - standard USDA values for dill pickles, per 1 medium spear (~35g).
+    // Typical nutrition.
     pickle: ingredientFactory('Dill Pickle', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 5, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1.5, sodium: 340, sugar: 0.5, protein: 0, fiber: 0.5 },
         },
     }),
-    // Generic/typical nutrition - standard USDA values for rolled oats, per 1 cup (~80g).
+    // Typical nutrition.
     rolledOats: ingredientFactory('Rolled Oats', {
         products: [{
             brand: '365', variant: 'Old Fashioned Rolled Oats', listings: [{ store: stores.wholeFoods }],
@@ -4897,7 +7622,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for pitted Medjool dates, per 1 date (~24g).
+    // Typical nutrition.
     medjoolDate: ingredientFactory('Medjool Dates (Pitted)', {
         conversions: {
             [u.gram.name]: { to: u.unit, factor: 1 / 24 },  // ~24g per pitted Medjool date
@@ -4905,12 +7630,13 @@ export const i = {
         products: [{
             brand: '365', variant: 'Pitted Medjool Dates', listings: [{ store: stores.wholeFoods, price: 6.99, link: 'https://www.amazon.com/365-Everyday-Value-Medjool-Pitted/dp/B074H7XH3H' }],
             nutrition: {
-                [u.unit.name]: { servings: 1, servingSize: 1, calories: 66, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 18, sodium: 0, sugar: 16, protein: 0.4, fiber: 1.6 },
+                // USDA FDC 168191, Dates, medjool. 1 date, pitted = 24 g. Folate is DFE. Selenium and vitamin E are not reported.
+                [u.unit.name]: { servings: 1, servingSize: 1, calories: 66, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 18, sodium: 0, sugar: 16, protein: 0.4, fiber: 1.6, potassium: 167, magnesium: 12.96, calcium: 15.36, iron: 0.216, zinc: 0.1056, copper: 0.0869, manganese: 0.071, phosphorus: 14.88, folate: 3.6, thiamin: 0.012, riboflavin: 0.0144, niacin: 0.3864, vitaminB6: 0.0598, vitaminA: 1.68, vitaminK1: 0.648, choline: 2.376 },
             },
         }],
     }),
 
-    // Generic/typical nutrition - allulose is a noncaloric sweetener, so zeroed.
+    // Typical nutrition.
     allulose: ingredientFactory('Allulose', {
         products: [{
             brand: 'Wholesome Yum', variant: 'Powdered Allulose', listings: [{ store: stores.amazon, price: 16.99, link: 'https://www.amazon.com/dp/B07RLP444V' }],
@@ -4920,7 +7646,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for maple extract, negligible per tsp.
+    // Typical nutrition.
     mapleExtract: ingredientFactory('Maple Extract', {
         products: [{
             brand: 'McCormick', variant: 'Pure Maple Extract', listings: [{ store: stores.amazon, price: 5.49, link: 'https://www.amazon.com/McCormick-Pure-Maple-Flavor/dp/B00032GJCO' }],
@@ -4930,7 +7656,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for ground flaxseed, per 1 tbsp (~7g).
+    // Typical nutrition.
     groundFlaxseed: ingredientFactory('Ground Flaxseed', {
         products: [{
             brand: '365', variant: 'Organic Ground Flaxseed', listings: [{ store: stores.wholeFoods }],
@@ -4940,7 +7666,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard USDA values for vanilla powder, negligible per ¼ tsp.
+    // Typical nutrition.
     vanillaPowder: ingredientFactory('Vanilla Powder', {
         products: [{
             brand: 'Native Vanilla', variant: 'Bean Powder', listings: [{ store: stores.amazon, price: 15.99, link: 'https://www.amazon.com/Native-Vanilla-Organic-Powder-ounce/dp/B07Z7J3KBK' }],
@@ -4950,18 +7676,24 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition - standard values for mini dark chocolate chips, per 1 tbsp (~11g).
+    // Typical nutrition.
     miniDarkChocolateChip: ingredientFactory('Mini Dark Chocolate Chips', {
         products: [{
             brand: '365', variant: 'Mini Chocolate Chips (Dark)', listings: [{ store: stores.wholeFoods }],
             nutrition: {
                 [u.cup.name]: { servings: 1, servingSize: 0.25, calories: 200, fat: 16, saturatedFat: 10, transFat: 0, cholesterol: 0, carbs: 24, sodium: 0, sugar: 20, protein: 2, fiber: 2 },
             },
+        },
+        {
+            brand: 'Guittard', variant: 'Semi-Sweet Chocolate Baking Chips (9 oz)', size: 9, sizeUnit: u.ounce,
+            listings: [{ store: stores.wholeFoods, price: 5.79, link: 'https://www.amazon.com/dp/B0GV4LDM1F' }],
+            nutrition: {
+                [u.gram.name]: { servings: 17, servingSize: 15, calories: 80, fat: 4, saturatedFat: 2.5, transFat: 0, cholesterol: 0, carbs: 10, sodium: 0, sugar: 8, protein: 1, fiber: 2 },
+            },
         }],
     }),
 
-    // From the product label: per 1 link (85g), 5 links per 12 oz package. The recipe tracks
-    // the package by count (5 links) and remembers that chicken sausage needs to finish at 165°F.
+    // Product label.
     chickenSausage: ingredientFactory('Chicken Sausage', {
         isMeatProduct: true,
         products: [{
@@ -4970,12 +7702,24 @@ export const i = {
             nutrition: {
                 [u.unit.name]: { servings: 5, servingSize: 1, calories: 190, fat: 13, saturatedFat: 3.5, transFat: 0.5, cholesterol: 80, carbs: 1, sodium: 420, sugar: 0, protein: 17, fiber: 0 },
             },
+        },
+        {
+            brand: 'Whole Foods Market', variant: 'Spicy Italian Chicken Sausage Links (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+            listings: [{ store: stores.wholeFoods, price: 5.99, link: 'https://www.amazon.com/dp/B07FZGK294' }],
+            nutrition: {
+                [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 100, fat: 3.5, saturatedFat: 1, transFat: 0, cholesterol: 75, carbs: 1, sodium: 710, sugar: 0, protein: 16, fiber: 1 },
+            },
+        },
+        {
+            brand: 'Whole Foods Market', variant: 'Organic Chicken Bratwurst (4 links, 12 oz)', size: 4, sizeUnit: u.unit, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 7.29, link: 'https://www.amazon.com/dp/B07NRFRFL7' }],
+            nutrition: {
+                [u.unit.name]: { servings: 4, servingSize: 1, calories: 110, fat: 5, saturatedFat: 1.5, transFat: 0, cholesterol: 70, carbs: 0, sodium: 570, sugar: 0, protein: 15, fiber: 0 },
+            },
         }],
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - standard USDA values
-    // for a raw boneless pork shoulder/butt roast (per pound). The user usually buys a
-    // pre-salted roast, so the cooking steps skip additional salt.
+    // Typical nutrition.
     porkShoulder: ingredientFactory('Pork Shoulder', {
         isMeatProduct: true,
         requiresDateLabel: true,
@@ -4988,8 +7732,7 @@ export const i = {
         }],
     }),
 
-    // From the product label: per 1 pack (100g), 4 servings per 12 oz package. The recipe
-    // cooks one 4-serving pack for 4 minutes, which is also the package's cook time.
+    // Product label.
     tinglyChiliMomofukuNoodles: ingredientFactory('Tingly Chili Momofuku Noodles', {
         products: [{
             brand: 'Momofuku', variant: 'Tingly Chili (12 oz, 4 packs)', size: 4, sizeUnit: u.unit, packageUnit: u.package,
@@ -5004,8 +7747,7 @@ export const i = {
         }],
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - fresh cranberries
-    // per 12 oz bag, based on standard USDA values (1 cup whole = ~100g).
+    // Typical nutrition.
     cranberry: ingredientFactory('Fresh Cranberries', {
         products: [{
             brand: 'generic', variant: 'Fresh Cranberries (12 oz bag)', size: 12, sizeUnit: u.ounce,
@@ -5013,10 +7755,24 @@ export const i = {
             nutrition: {
                 [u.ounce.name]: { servings: 1, servingSize: 1, calories: 14, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3.6, sodium: 0, sugar: 1.4, protein: 0.1, fiber: 1.4 },
             },
+        },
+        {
+            brand: 'Organic', variant: 'Organic Fresh Cranberries (12 oz)', size: 12, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 3.5, link: 'https://www.amazon.com/dp/B000P717RS' }],
+            nutrition: {
+                [u.ounce.name]: { servings: 12, servingSize: 1, calories: 13.04, fat: 0.04, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3.39, sodium: 0.57, sugar: 1.21, protein: 0.13, fiber: 1.02 },
+            },
         }],
     }),
 
     sugar: ingredientFactory('Sugar', {
+        products: [{
+            brand: '365', variant: 'Organic Sugar (32 oz)', size: 32, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, price: 4.29, link: 'https://www.amazon.com/dp/B074VBL8FP' }],
+            nutrition: {
+                [u.tsp.name]: { servings: 113, servingSize: 2, calories: 30, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 8, sodium: 0, sugar: 8, protein: 0, fiber: 0 },
+            },
+        }],
         conversions: {
             [u.cup.name]: { to: u.ounce, factor: 7.1 },
         },
@@ -5025,8 +7781,7 @@ export const i = {
         },
     }),
 
-    // Generic/typical nutrition (not from a specific brand's label) - zest of one medium
-    // orange (~2 tbsp, ~6g), negligible macros but real flavor.
+    // Typical nutrition.
     orangeZest: ingredientFactory('Orange Zest', {
         nutrition: {
             [u.unit.name]: { servings: 1, servingSize: 1, calories: 1, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.3, sodium: 0, sugar: 0, protein: 0, fiber: 0.1 },
@@ -5051,38 +7806,1297 @@ export const i = {
         }],
     }),
 
-    // USDA SR Legacy 173410, Butter, salted, scaled from per 100 g to 1 tbsp (14.2 g).
-    // The Cheddy Mac box says "butter" and does not say salted or unsalted.
+    // USDA.
     saltedButter: ingredientFactory('Salted Butter', {
+        products: [{
+            brand: '365', variant: 'Salted Butter (16 oz)', size: 16, sizeUnit: u.ounce,
+            listings: [{ store: stores.wholeFoods, price: 3.99, link: 'https://www.amazon.com/dp/B08BQS7BRR' }],
+            nutrition: {
+                [u.tbsp.name]: { servings: 32, servingSize: 1, calories: 100, fat: 11, saturatedFat: 7, transFat: 0, cholesterol: 0, carbs: 0, sodium: 90, sugar: 0, protein: 0, fiber: 0 },
+            },
+        }],
         nutrition: {
             [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 102, fat: 11.52, saturatedFat: 7.29, transFat: 0.47, cholesterol: 30.53, carbs: 0.01, sodium: 91, sugar: 0.01, protein: 0.12, fiber: 0 },
         },
     }),
 
-    // USDA SR Legacy 170872, milk, lowfat, 1% milkfat, with added vitamin A and D,
-    // scaled from per 100 g to 1 cup (244 g). Trans fat is not reported on that record.
-    // The Cheddy Mac box says "low fat milk".
+    // USDA.
     lowFatMilk: ingredientFactory('Low-Fat Milk', {
         nutrition: {
             [u.cup.name]: { servings: 1, servingSize: 1, calories: 102, fat: 2.37, saturatedFat: 1.54, transFat: 0, cholesterol: 12.2, carbs: 12.18, sodium: 107, sugar: 12.69, protein: 8.22, fiber: 0 },
         },
     }),
 
+    // Typical nutrition.
+    spaghetti: ingredientFactory('Spaghetti', {
+        nutrition: {
+            [u.ounce.name]: { servings: 1, servingSize: 2, calories: 200, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 42, sodium: 0, sugar: 1.5, protein: 7, fiber: 2 },
+        },
+    }),
+
+    // Typical nutrition.
+    parmesan: ingredientFactory('Grated Parmesan', {
+        nutrition: {
+            [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 22, fat: 1.4, saturatedFat: 0.9, transFat: 0, cholesterol: 4, carbs: 0.2, sodium: 76, sugar: 0, protein: 2, fiber: 0 },
+        },
+    }),
+
+    // Typical nutrition.
+    freshBasil: ingredientFactory('Fresh Basil', {
+        nutrition: {
+            [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 0.1, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
+        },
+    }),
+
+    // Typical nutrition.
+    romanoParmigiano: ingredientFactory('Romano-Parmigiano', {
+        nutrition: {
+            [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 22, fat: 1.4, saturatedFat: 0.9, transFat: 0, cholesterol: 4, carbs: 0.2, sodium: 76, sugar: 0, protein: 2, fiber: 0 },
+        },
+    }),
+
+    // Product label.
+    dryQuinoa: ingredientFactory('Uncooked Quinoa', {
+        products: [
+            {
+                brand: '365', variant: 'Organic White Quinoa (16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.19, link: 'https://www.amazon.com/dp/B084NHCJWK' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 10, servingSize: 0.25, calories: 160, fat: 2.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 31, sodium: 0, sugar: 1, protein: 6, fiber: 3 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    apple: ingredientFactory('Apple', {
+        products: [
+            {
+                brand: 'Organic', variant: 'Honeycrisp (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 3.29, link: 'https://www.amazon.com/dp/B001GIP2A8' }],
+                nutrition: {
+                    // USDA FDC 1750343, Apples, honeycrisp, with skin, raw, scaled from per 100 g to 1 oz (28.3495 g). Folate total is reported as 0. Iron is reported as 0. Vitamin A, C, E, K, selenium, and choline are not reported.
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 17.02, fat: 0.03, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 4.16, sodium: 0.04, sugar: 3.51, protein: 0.03, fiber: 0.49, potassium: 27.7825, magnesium: 1.1765, calcium: 1.0971, zinc: 0.0051, copper: 0.0065, manganese: 0.0113, phosphorus: 2.2254, thiamin: 0.0026, riboflavin: 0.021, niacin: 0.021, vitaminB6: 0.0094 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Granny Smith (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.49, link: 'https://www.amazon.com/dp/B003TQA73M' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 16.44, fat: 0.05, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 3.86, sodium: 0.28, sugar: 2.72, protein: 0.12, fiber: 0.79 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Fuji (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.49, link: 'https://www.amazon.com/dp/B000YTXXDI' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 17.86, fat: 0.05, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 4.31, sodium: 0.28, sugar: 3.31, protein: 0.06, fiber: 0.6 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Cosmic Crisp (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B0829RV69F' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 14.74, fat: 0.05, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 3.92, sodium: 0.28, sugar: 2.95, protein: 0.07, fiber: 0.68 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    sweetPotato: ingredientFactory('Sweet Potato', {
+        products: [
+            {
+                brand: 'Organic', variant: 'Orange Sweet Potato (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.99, link: 'https://www.amazon.com/dp/B07FZKXQT2' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 24.38, fat: 0.01, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 5.7, sodium: 15.59, sugar: 1.19, protein: 0.45, fiber: 0.85 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Red Sweet Potato (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 1.99, link: 'https://www.amazon.com/dp/B0787TK7XY' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 24.38, fat: 0.01, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 5.7, sodium: 15.59, sugar: 1.19, protein: 0.45, fiber: 0.85 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    redOnion: ingredientFactory('Red Onion', {
+        products: [
+            {
+                brand: 'Generic', variant: 'Red Onion (sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.19, link: 'https://www.amazon.com/dp/B0787T926H' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 11.34, fat: 0.03, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 2.65, sodium: 1.13, sugar: 1.2, protein: 0.31, fiber: 0.48 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    jalapeno: ingredientFactory('Jalapeño Pepper', {
+        products: [
+            {
+                brand: 'Generic', variant: 'Green Jalapeño (sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 3.99, link: 'https://www.amazon.com/dp/B0787VZY5V' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 8.22, fat: 0.1, saturatedFat: 0.03, transFat: 0, cholesterol: 0, carbs: 1.84, sodium: 0.85, sugar: 1.17, protein: 0.26, fiber: 0.79 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    peach: ingredientFactory('Peach', {
+        products: [
+            {
+                brand: 'Generic', variant: 'Yellow Peach (sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.79, link: 'https://www.amazon.com/dp/B07J6Y2K75' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 11.06, fat: 0.07, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 2.7, sodium: 0, sugar: 2.38, protein: 0.26, fiber: 0.43 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    pear: ingredientFactory('Pear', {
+        products: [
+            {
+                brand: 'Organic', variant: 'D\'Anjou (sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 2.69, link: 'https://www.amazon.com/dp/B000P6L3QE' }],
+                nutrition: {
+                    // USDA FDC 169118, Pears, raw, scaled from per 100 g to 1 oz (28.3495 g). Folate is DFE.
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 16.16, fat: 0.04, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 4.32, sodium: 0.28, sugar: 2.76, protein: 0.1, fiber: 0.88, potassium: 32.8854, magnesium: 1.9845, calcium: 2.5515, iron: 0.051, zinc: 0.0283, copper: 0.0232, selenium: 0.0283, manganese: 0.0136, phosphorus: 3.4019, folate: 1.9845, thiamin: 0.0034, riboflavin: 0.0074, niacin: 0.0456, vitaminB6: 0.0082, vitaminA: 0.2835, vitaminC: 1.219, vitaminE: 0.034, vitaminK1: 1.2474, choline: 1.4458 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    brusselsSprouts: ingredientFactory('Brussels Sprouts', {
+        products: [
+            {
+                brand: 'Generic', variant: 'Fresh Brussels Sprouts (2 lb bag)', size: 2, sizeUnit: u.pound,
+                listings: [{ store: stores.wholeFoods, price: 5.69, link: 'https://www.amazon.com/dp/B08285KYVT' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 32, servingSize: 1, calories: 12.19, fat: 0.09, saturatedFat: 0.02, transFat: 0, cholesterol: 0, carbs: 2.54, sodium: 7.09, sugar: 0.62, protein: 0.96, fiber: 1.08 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    avocado: ingredientFactory('Avocado', {
+        products: [
+            {
+                brand: 'Organic', variant: 'Hass Large (sold individually)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 2.5, link: 'https://www.amazon.com/dp/B0014GLSE6' }],
+                nutrition: {
+                    // USDA FDC 171705, Avocados, raw, all commercial varieties. 1 NLEA serving = 50 g = 1/4 avocado. Folate is DFE.
+                    [u.unit.name]: { servings: 4, servingSize: 0.25, calories: 80, fat: 7, saturatedFat: 1.1, transFat: 0, cholesterol: 0, carbs: 4.3, sodium: 3.5, sugar: 0.33, protein: 1, fiber: 3.4, potassium: 242.5, magnesium: 14.5, calcium: 6, iron: 0.275, zinc: 0.32, copper: 0.095, selenium: 0.2, manganese: 0.071, phosphorus: 26, folate: 40.5, thiamin: 0.0335, riboflavin: 0.065, niacin: 0.87, vitaminB6: 0.1285, vitaminA: 3.5, vitaminC: 5, vitaminE: 1.035, vitaminK1: 10.5, choline: 7.1 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Hass Avocado Bag (4 ct)', size: 4, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.99, link: 'https://www.amazon.com/dp/B07FYCB4WX' }],
+                nutrition: {
+                    // USDA FDC 171705, Avocados, raw, all commercial varieties. 1 NLEA serving = 50 g = 1/4 avocado. Folate is DFE.
+                    [u.unit.name]: { servings: 16, servingSize: 0.25, calories: 80, fat: 7, saturatedFat: 1.1, transFat: 0, cholesterol: 0, carbs: 4.3, sodium: 3.5, sugar: 0.33, protein: 1, fiber: 3.4, potassium: 242.5, magnesium: 14.5, calcium: 6, iron: 0.275, zinc: 0.32, copper: 0.095, selenium: 0.2, manganese: 0.071, phosphorus: 26, folate: 40.5, thiamin: 0.0335, riboflavin: 0.065, niacin: 0.87, vitaminB6: 0.1285, vitaminA: 3.5, vitaminC: 5, vitaminE: 1.035, vitaminK1: 10.5, choline: 7.1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    mandarin: ingredientFactory('Mandarin / Clementine', {
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Clementine (3 lb bag)', size: 3, sizeUnit: u.pound,
+                listings: [{ store: stores.wholeFoods, price: 4.99, link: 'https://www.amazon.com/dp/B01M2VFYCN' }],
+                nutrition: {
+                    // USDA FDC 169105, Tangerines, (mandarin oranges), raw. 1 small (2-1/4" dia) = 76 g. Folate is DFE.
+                    [u.unit.name]: { servings: 18, servingSize: 1, calories: 40, fat: 0.24, saturatedFat: 0.03, transFat: 0, cholesterol: 0, carbs: 10, sodium: 1.5, sugar: 8.041, protein: 0.62, fiber: 1.4, potassium: 126.2, magnesium: 9.12, calcium: 28.12, iron: 0.114, zinc: 0.0532, copper: 0.0319, selenium: 0.076, manganese: 0.0296, phosphorus: 15.2, folate: 12.16, thiamin: 0.0441, riboflavin: 0.0274, niacin: 0.2858, vitaminB6: 0.0593, vitaminA: 25.84, vitaminC: 20.292, vitaminE: 0.152, choline: 7.752 },
+                },
+            },
+            {
+                brand: 'Organic', variant: 'Organic Mandarins (2 lb bag)', size: 2, sizeUnit: u.pound, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.99, link: 'https://www.amazon.com/dp/B07PNCQ2RR' }],
+                nutrition: {
+                    // USDA FDC 169105, Tangerines, (mandarin oranges), raw. 1 medium (2-1/2" dia) = 88 g. Folate is DFE.
+                    [u.unit.name]: { servings: 10, servingSize: 1, calories: 50, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 12, sodium: 0, sugar: 10, protein: 1, fiber: 2, potassium: 146.08, magnesium: 10.56, calcium: 32.56, iron: 0.132, zinc: 0.0616, copper: 0.037, selenium: 0.088, manganese: 0.0343, phosphorus: 17.6, folate: 14.08, thiamin: 0.051, riboflavin: 0.0317, niacin: 0.3309, vitaminB6: 0.0686, vitaminA: 29.92, vitaminC: 23.496, vitaminE: 0.176, choline: 8.976 },
+                },
+            },
+            {
+                brand: 'Kishu', variant: 'Mandarin (16 oz)', size: 16, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B07N1PCCP6' }],
+                nutrition: {
+                    // Same existing USDA FDC 169105 medium mandarin values as the organic mandarin product. Not a Kishu label.
+                    [u.unit.name]: { servings: 10, servingSize: 1, calories: 50, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 12, sodium: 0, sugar: 10, protein: 1, fiber: 2, potassium: 146.08, magnesium: 10.56, calcium: 32.56, iron: 0.132, zinc: 0.0616, copper: 0.037, selenium: 0.088, manganese: 0.0343, phosphorus: 17.6, folate: 14.08, thiamin: 0.051, riboflavin: 0.0317, niacin: 0.3309, vitaminB6: 0.0686, vitaminA: 29.92, vitaminC: 23.496, vitaminE: 0.176, choline: 8.976 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    porkSausage: ingredientFactory('Pork Sausage', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Spicy Italian Pork Sausage (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 5.99, link: 'https://www.amazon.com/dp/B07PK4W2K7' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 160, fat: 10, saturatedFat: 3.5, transFat: 0, cholesterol: 50, carbs: 1, sodium: 510, sugar: 0, protein: 15, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Bulk Mild Italian Pork Sausage (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 7.39, link: 'https://www.amazon.com/dp/B0787Z4BLG' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 160, fat: 11, saturatedFat: 3.5, transFat: 0, cholesterol: 0, carbs: 1, sodium: 480, sugar: 0, protein: 15, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Country Pork Breakfast Sausage (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 5.98, link: 'https://www.amazon.com/dp/B07R7P7BQQ' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 320, fat: 25, saturatedFat: 9, transFat: 0, cholesterol: 75, carbs: 2, sodium: 770, sugar: 2, protein: 17, fiber: 0 },
+                },
+            },
+            {
+                brand: '365', variant: 'Country Breakfast Pork Sausage (16 oz package)', size: 16, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 6.49, link: 'https://www.amazon.com/dp/B0914WXJZ7' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 6, servingSize: 2.5, calories: 210, fat: 16, saturatedFat: 5, transFat: 0, cholesterol: 40, carbs: 1, sodium: 500, sugar: 0.99, protein: 10, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    groundBeef: ingredientFactory('Ground Beef', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: '90/10 Ground Beef (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 8.99, link: 'https://www.amazon.com/dp/B07DS8DMQC' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 4, servingSize: 4, calories: 210, fat: 12, saturatedFat: 5, transFat: 0, cholesterol: 80, carbs: 0, sodium: 80, sugar: 0, protein: 24, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: '80/20 Ground Beef (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 6.39, link: 'https://www.amazon.com/dp/B0FK5KMY1P' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 5.33, servingSize: 3, calories: 230, fat: 18, saturatedFat: 7, transFat: 0, cholesterol: 65, carbs: 0, sodium: 60, sugar: 0, protein: 16, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    porkChop: ingredientFactory('Pork Loin', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Bone-In Loin Chop (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 5.25, link: 'https://www.amazon.com/dp/B07NQPWTMC' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 48.19, fat: 2.56, saturatedFat: 0.85, transFat: 0.03, cholesterol: 19.56, carbs: 0, sodium: 15.59, sugar: 0, protein: 5.87, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Boneless Loin Chop (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 7.99, link: 'https://www.amazon.com/dp/B07G592VN5' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 56.98, fat: 3.67, saturatedFat: 1.25, transFat: 0.02, cholesterol: 16.73, carbs: 0, sodium: 23.25, sugar: 0, protein: 5.99, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    beefSteak: ingredientFactory('Beef Steak', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Bone-In Ribeye Steak (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 21.59, link: 'https://www.amazon.com/dp/B078TFVXX2' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 72.04, fat: 5.68, saturatedFat: 2.26, transFat: 0.28, cholesterol: 17.76, carbs: 0, sodium: 12.06, sugar: 0, protein: 5.31, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Chuck Flat Iron Steak, Pasture Raised (fresh)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 6.99, link: 'https://www.amazon.com/dp/B07DF7XJCW' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 65.69, fat: 5.05, saturatedFat: 1.8, transFat: 0.19, cholesterol: 18.92, carbs: 0, sodium: 13.73, sugar: 0, protein: 5.22, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Boneless Ribeye Steak (fresh, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 27.99, link: 'https://www.amazon.com/dp/B07D9LXYFM' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 72.04, fat: 5.68, saturatedFat: 2.26, transFat: 0.28, cholesterol: 17.76, carbs: 0, sodium: 12.06, sugar: 0, protein: 5.31, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Organic Grass-Fed NY Strip Steak, boneless (fresh, sold by lb)', size: 1, sizeUnit: u.pound, organic: true, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 23.19, link: 'https://www.amazon.com/dp/B0FK5JSJRP' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 16, servingSize: 1, calories: 46.16, fat: 2.31, saturatedFat: 0.98, transFat: 0, cholesterol: 17.31, carbs: 0, sodium: 12.79, sugar: 0, protein: 6.27, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    whiteMushroom: ingredientFactory('White Mushroom', {
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Organic White Mushrooms (8 oz)', size: 8, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B07NQKHX9N' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 8, servingSize: 1, calories: 6.24, fat: 0.1, saturatedFat: 0.01, transFat: 0, cholesterol: 0, carbs: 0.92, sodium: 1.42, sugar: 0.56, protein: 0.88, fiber: 0.28 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    portabellaMushroom: ingredientFactory('Portabella Mushroom', {
+        products: [
+            {
+                brand: 'Phillips Mushroom Farms', variant: 'Organic Portabella Mushroom Caps (14 oz)', size: 14, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 7.39, link: 'https://www.amazon.com/dp/B07FTTPJPG' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 14, servingSize: 1, calories: 6.24, fat: 0.1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 1.1, sodium: 2.55, sugar: 0.71, protein: 0.6, fiber: 0.37 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    greenPeas: ingredientFactory('Green Peas (Frozen)', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Green Peas No Salt Added (Frozen, 16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.89, link: 'https://www.amazon.com/dp/B074H4SHTD' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 5, servingSize: 0.5, calories: 70, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 12, sodium: 0, sugar: 4, protein: 4, fiber: 4 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    sweetCorn: ingredientFactory('Sweet Corn (Frozen)', {
+        products: [
+            {
+                brand: 'Cascadian Farm', variant: 'Organic Sweet Corn (Frozen, 10 oz)', size: 10, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.99, link: 'https://www.amazon.com/dp/B000REL6V6' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3.33, servingSize: 0.75, calories: 90, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 19, sodium: 0, sugar: 4, protein: 3, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    greekYogurt: ingredientFactory('Greek Yogurt', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Greek Whole Milk Yogurt, Plain (32 oz)', size: 32, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 6.99, link: 'https://www.amazon.com/dp/B07MYG86VS' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 5, servingSize: 0.75, calories: 150, fat: 6, saturatedFat: 3.5, transFat: 0, cholesterol: 0, carbs: 7, sodium: 65, sugar: 5, protein: 16, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    fetaCheese: ingredientFactory('Feta', {
+        products: [
+            {
+                brand: '365', variant: 'Feta Crumbles (6 oz)', size: 6, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 4.49, link: 'https://www.amazon.com/dp/B074JD6HH5' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 6, servingSize: 1, calories: 70, fat: 4, saturatedFat: 2.5, transFat: 0, cholesterol: 15, carbs: 2, sodium: 340, sugar: 0.99, protein: 6, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    cheddarCheese: ingredientFactory('Cheddar', {
+        products: [
+            {
+                brand: 'Cabot', variant: 'Seriously Sharp Cheddar Bar (8 oz)', size: 8, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 2.51, link: 'https://www.amazon.com/dp/B00LN76PC6' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 8, servingSize: 1, calories: 110, fat: 9, saturatedFat: 6, transFat: 0, cholesterol: 30, carbs: 1, sodium: 200, sugar: 0, protein: 7, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    pecorinoRomano: ingredientFactory('Pecorino Romano', {
+        products: [
+            {
+                brand: 'Fulvi', variant: 'Pecorino Romano (wedge, sold by lb)', size: 1, sizeUnit: u.pound, bulk: true,
+                listings: [{ store: stores.wholeFoods, price: 16.81, link: 'https://www.amazon.com/dp/B078F7M6GJ' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 90.7, servingSize: 1, calories: 20, fat: 2, saturatedFat: 1, transFat: 0, cholesterol: 5, carbs: 0, sodium: 100, sugar: 0, protein: 1, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    smokedSalmon: ingredientFactory('Smoked Salmon', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Spence', variant: 'Traditional Scottish Style Smoked Salmon (4 oz)', size: 4, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 9.59, link: 'https://www.amazon.com/dp/B010OUFRI0' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 2, servingSize: 2, calories: 130, fat: 8, saturatedFat: 2, transFat: 0, cholesterol: 35, carbs: 0, sodium: 700, sugar: 0, protein: 13, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    turkeyBacon: ingredientFactory('Turkey Bacon', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: '365', variant: 'Organic Sugar-Free Uncured Turkey Bacon (8 oz)', size: 8, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.62, link: 'https://www.amazon.com/dp/B0FBSD9L7B' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 8, servingSize: 1, calories: 45, fat: 2.5, saturatedFat: 0.5, transFat: 0, cholesterol: 20, carbs: 0, sodium: 270, sugar: 0, protein: 6, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    veganButterySpread: ingredientFactory('Vegan Buttery Spread Alternative', {
+        products: [
+            {
+                brand: 'Earth Balance', variant: 'Organic Buttery Whipped Spread (13 oz)', size: 13, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.49, link: 'https://www.amazon.com/dp/B01MZH88DU' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 33, servingSize: 1, calories: 80, fat: 9, saturatedFat: 2.5, transFat: 0, cholesterol: 0, carbs: 0, sodium: 90, sugar: 0, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    nonAlcoholicBeer: ingredientFactory('Non-Alcoholic Beer', {
+        products: [
+            {
+                brand: 'Stella Artois', variant: '0.0 Non-Alcoholic Beer (6 pack, 11.2 fl oz)', size: 6, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 9.99, link: 'https://www.amazon.com/dp/B0BRP8BY8X' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 6, servingSize: 11.2, calories: 59, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 13.2, sodium: 0, sugar: 0, protein: 1.5, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    gingerAle: ingredientFactory('Ginger Ale (Zero Sugar)', {
+        products: [
+            {
+                brand: 'Zevia', variant: 'Zero Sugar Ginger Ale (6 pack, 12 oz)', size: 6, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.59, link: 'https://www.amazon.com/dp/B00C0TEHVC' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 6, servingSize: 12, calories: 0, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0, sodium: 0, sugar: 0, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    prebioticSoda: ingredientFactory('Prebiotic Soda', {
+        products: [
+            {
+                brand: 'Poppi', variant: 'Cherry Limeade (4 pack, 12 fl oz)', size: 4, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 6.49, link: 'https://www.amazon.com/dp/B0C34QZD1L' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 4, servingSize: 12, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 0, sugar: 5, protein: 0, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Olipop', variant: 'Caramel Apple (12 oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 1.99, link: 'https://www.amazon.com/dp/B0GKD2XP4G' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 12, calories: 50, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 16, sodium: 30, sugar: 5, protein: 0, fiber: 9 },
+                },
+            },
+            {
+                brand: 'Poppi', variant: 'Watermelon (12 oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 2.49, link: 'https://www.amazon.com/dp/B092KKW86T' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 12, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 0, sugar: 5, protein: 0, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Poppi', variant: 'Root Beer (12 oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 2.49, link: 'https://www.amazon.com/dp/B09G9B91J3' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 12, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 35, sugar: 5, protein: 0, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    babyFoodPouch: ingredientFactory('Baby Food Pouch (Meat & Veg)', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Serenity Kids', variant: 'Chicken Organic Pouch (3.5 oz)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.19, link: 'https://www.amazon.com/dp/B07NR6CJLN' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 90, fat: 5, saturatedFat: 1, transFat: 0, cholesterol: 10, carbs: 8, sodium: 60, sugar: 3, protein: 5, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Serenity Kids', variant: 'Grass-Fed Bison, Kabocha Squash & Spinach Organic Pouch (3.5 oz)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.19, link: 'https://www.amazon.com/dp/B07NRKKMRL' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 80, fat: 5, saturatedFat: 1, transFat: 0, cholesterol: 10, carbs: 5, sodium: 25, sugar: 2, protein: 5, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Serenity Kids', variant: 'Beef, Sweet Potato & Kale Organic Pouch (3.5 oz)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.19, link: 'https://www.amazon.com/dp/B07NRCDWGB' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 100, fat: 5, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 10, sodium: 25, sugar: 3, protein: 5, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    soup: ingredientFactory('Prepared Soup', {
+        products: [
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Nana\'s Chicken Noodle Soup (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 6.74, link: 'https://www.amazon.com/dp/B0884VYWR3' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3, servingSize: 1, calories: 80, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 11, sodium: 620, sugar: 2, protein: 7, fiber: 1 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Turkey & Wild Rice Soup (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 6.74, link: 'https://www.amazon.com/dp/B089PMDGR3' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3, servingSize: 1, calories: 190, fat: 8, saturatedFat: 4.5, transFat: 0, cholesterol: 35, carbs: 22, sodium: 720, sugar: 3, protein: 8, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Double Cheddar Broccoli Soup (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 9.99, link: 'https://www.amazon.com/dp/B089PMG9LB' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3, servingSize: 1, calories: 310, fat: 23, saturatedFat: 14, transFat: 1, cholesterol: 75, carbs: 14, sodium: 870, sugar: 3, protein: 13, fiber: 1 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Chile Verde Chicken Soup (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 10.79, link: 'https://www.amazon.com/dp/B09XC2L3DS' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 3, servingSize: 1, calories: 159, fat: 7, saturatedFat: 1, transFat: 0, cholesterol: 14.7, carbs: 18, sodium: 629.7, sugar: 4, protein: 7, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Classic Beef Chili (24 oz)', size: 24, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 7.34, link: 'https://www.amazon.com/dp/B089PMTQ67' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 2.5, servingSize: 1, calories: 300, fat: 17, saturatedFat: 6, transFat: 0, cholesterol: 55, carbs: 25, sodium: 600, sugar: 7, protein: 20, fiber: 9 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    frozenPizza: ingredientFactory('Frozen Pizza', {
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Mushroom with Truffle Sauce Pizza (13.4 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.69, link: 'https://www.amazon.com/dp/B0CNS3V1CM' }],
+                nutrition: {
+                    [u.gram.name]: { servings: 3, servingSize: 126, calories: 310, fat: 13, saturatedFat: 4.5, transFat: 0, cholesterol: 20, carbs: 37, sodium: 550, sugar: 1, protein: 12, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Caulipower', variant: 'Cheese Lovers Cauliflower Crust Pizza (11.1 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.74, link: 'https://www.amazon.com/dp/B0B9J5DXP6' }],
+                nutrition: {
+                    [u.gram.name]: { servings: 2, servingSize: 157, calories: 400, fat: 18, saturatedFat: 7, transFat: 0, cholesterol: 55, carbs: 46, sodium: 630, sugar: 4, protein: 14, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Caulipower', variant: 'Veggie Cauliflower Crust Pizza (10.9 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.74, link: 'https://www.amazon.com/dp/B0747V9FBB' }],
+                nutrition: {
+                    [u.gram.name]: { servings: 2, servingSize: 165, calories: 310, fat: 14, saturatedFat: 4, transFat: 0, cholesterol: 0, carbs: 37, sodium: 500, sugar: 2, protein: 10, fiber: 3 },
+                },
+            },
+            {
+                brand: 'Whole Foods Market', variant: 'Burrata Pesto Pizza (13.5 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 7.69, link: 'https://www.amazon.com/dp/B0CNS4KYFR' }],
+                nutrition: {
+                    [u.gram.name]: { servings: 3, servingSize: 128, calories: 330, fat: 15, saturatedFat: 5, transFat: 0, cholesterol: 15, carbs: 38, sodium: 620, sugar: 2, protein: 11, fiber: 3 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    tacoShell: ingredientFactory('Taco Shells', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Blue Corn Taco Shells (5.5 oz)', size: 12, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B074J7QC8R' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 6, servingSize: 2, calories: 120, fat: 7, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 14, sodium: 0, sugar: 0, protein: 2, fiber: 1 },
+                },
+            },
+            {
+                brand: '365', variant: 'Organic Yellow Corn Taco Shells (5.5 oz)', size: 12, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.49, link: 'https://www.amazon.com/dp/B074H577W3' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 6, servingSize: 2, calories: 120, fat: 7, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 14, sodium: 0, sugar: 0, protein: 2, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    bagel: ingredientFactory('Bagels', {
+        products: [
+            {
+                brand: 'Dave\'s Killer Bread', variant: 'Organic Cinnamon Raisin Remix Bagels (5 ct)', size: 5, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 6.39, link: 'https://www.amazon.com/dp/B01N5I0QS2' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 5, servingSize: 1, calories: 270, fat: 3, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 51, sodium: 400, sugar: 11, protein: 12, fiber: 3 },
+                },
+            },
+            {
+                brand: '365', variant: 'Everything Bagels (6 ct, 18 oz)', size: 6, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 3.19, link: 'https://www.amazon.com/dp/B0DPXJWSQD' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 6, servingSize: 1, calories: 240, fat: 2, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 44, sodium: 280, sugar: 3, protein: 8, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    crescentRoll: ingredientFactory('Crescent Rolls', {
+        products: [
+            {
+                brand: 'Immaculate Baking Company', variant: 'Organic Crescent Rolls (8 oz, 8 ct)', size: 8, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.34, link: 'https://www.amazon.com/dp/B07N3F2PDV' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 8, servingSize: 1, calories: 90, fat: 3, saturatedFat: 1.5, transFat: 0, cholesterol: 0, carbs: 13, sodium: 300, sugar: 2, protein: 1, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Typical nutrition.
+    cinnamonRoll: ingredientFactory('Cinnamon Rolls', {
+        products: [
+            {
+                brand: 'Immaculate Baking Company', variant: 'Organic Gingerbread Cinnamon Rolls with Icing (5 ct, 17.5 oz)', size: 5, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 6, link: 'https://www.amazon.com/dp/B0FG8FZFSZ' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 5, servingSize: 1, calories: 330, fat: 12, saturatedFat: 5, transFat: 0, cholesterol: 0, carbs: 53, sodium: 710, sugar: 24, protein: 4, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    croissant: ingredientFactory('Croissants', {
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Frozen Mini Butter Croissants (12 ct, 11 oz)', size: 12, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.44, link: 'https://www.amazon.com/dp/B0HCNRFW2W' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 12, servingSize: 1, calories: 130, fat: 7, saturatedFat: 4.5, transFat: 0, cholesterol: 25, carbs: 14, sodium: 135, sugar: 2, protein: 3, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    cupcake: ingredientFactory('Cupcake', {
+        products: [
+            {
+                brand: 'Whole Foods Market Kitchens', variant: 'Carrot Cupcake, Vegan (3 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 3.29, link: 'https://www.amazon.com/dp/B0DTB3RP54' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 380, fat: 20, saturatedFat: 4, transFat: 0, cholesterol: 0, carbs: 48, sodium: 240, sugar: 34, protein: 3, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    pretzelCrisps: ingredientFactory('Pretzel Crisps', {
+        products: [
+            {
+                brand: 'Snack Factory', variant: 'Brioche Pretzel Crisps (7.2 oz)', size: 7.2, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 3.27, link: 'https://www.amazon.com/dp/B0DCQJBDFK' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 7, servingSize: 1, calories: 110, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 23, sodium: 220, sugar: 2, protein: 3, fiber: 0.5 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    cereal: ingredientFactory('Cereal', {
+        products: [
+            {
+                brand: 'Food for Life', variant: 'Ezekiel 4:9 Organic Sprouted Cinnamon Raisin (16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 8.49, link: 'https://www.amazon.com/dp/B000VK9VY0' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 8, servingSize: 0.5, calories: 190, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 41, sodium: 160, sugar: 8, protein: 7, fiber: 5 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    frozenWaffles: ingredientFactory('Frozen Waffles', {
+        products: [
+            {
+                brand: 'Van\'s', variant: 'Power Grains Waffles (9 oz)', size: 6, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.69, link: 'https://www.amazon.com/dp/B00CJ5U2IE' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 3, servingSize: 2, calories: 200, fat: 7, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 26, sodium: 170, sugar: 6, protein: 10, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    fruitNutCrisps: ingredientFactory('Fruit & Nut Crisps', {
+        products: [
+            {
+                brand: 'Raincoast Crisps', variant: 'Rosemary Raisin Pecan (5.3 oz)', size: 5.3, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 7.19, link: 'https://www.amazon.com/dp/B0781225KS' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 10, servingSize: 3, calories: 70, fat: 2.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 9, sodium: 90, sugar: 3, protein: 2, fiber: 1 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    tacoSeasoning: ingredientFactory('Taco Seasoning Mix', {
+        products: [
+            {
+                brand: 'Simply Organic', variant: 'Mild Taco Seasoning Mix (1 oz)', size: 1, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 1.99, link: 'https://www.amazon.com/dp/B06X9TWZHM' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 4, servingSize: 1, calories: 20, fat: 0.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 4, sodium: 310, sugar: 1, protein: 1, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    plantBasedWings: ingredientFactory('Plant-Based Chicken Wings (Frozen)', {
+        products: [
+            {
+                brand: 'Daring', variant: 'Plant-Based Buffalo Chicken Wings (8 oz)', size: 8, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 5.39, link: 'https://www.amazon.com/dp/B0BC26YRDT' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 3, servingSize: 6, calories: 170, fat: 8, saturatedFat: 1, transFat: 0, cholesterol: 0, carbs: 17, sodium: 760, sugar: 0, protein: 9, fiber: 4 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    plantBasedSteak: ingredientFactory('Plant-Based Steak (Frozen)', {
+        products: [
+            {
+                brand: 'Chunk', variant: 'Plant Based Steaks (2 ct, 8 oz)', size: 2, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 10.49, link: 'https://www.amazon.com/dp/B0G7LRDGZV' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 1, calories: 160, fat: 4.5, saturatedFat: 3.5, transFat: 0, cholesterol: 0, carbs: 4, sodium: 220, sugar: 0, protein: 25, fiber: 3 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    blueZonesSpicySweetHawaiianBowl: ingredientFactory('Blue Zones Kitchen Spicy Sweet Hawaiian Bowl', {
+        products: [
+            {
+                brand: 'Blue Zones Kitchen', variant: 'Spicy Sweet Hawaiian Bowl (8.5 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.96, link: 'https://www.amazon.com/dp/B0F24SJSRT' }],
+                nutrition: {
+                    // Label micronutrients: calcium 70 mg, iron 2.3 mg, potassium 570 mg.
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 250, fat: 9, saturatedFat: 4.5, transFat: 0, cholesterol: 0, carbs: 35, sodium: 430, sugar: 6, protein: 10, fiber: 8, calcium: 70, iron: 2.3, potassium: 570 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    blueZonesGingerSesameBowl: ingredientFactory('Blue Zones Kitchen Ginger Sesame Bowl', {
+        products: [
+            {
+                brand: 'Blue Zones Kitchen', variant: 'Ginger Sesame Bowl (8 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.96, link: 'https://www.amazon.com/dp/B0CDZL6QSD' }],
+                nutrition: {
+                    // Label micronutrients: calcium 69 mg, iron 3 mg, potassium 434 mg.
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 240, fat: 7, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 35, sodium: 460, sugar: 5, protein: 11, fiber: 7, calcium: 69, iron: 3, potassium: 434 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    saladKit: ingredientFactory('Salad Kit', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Kale Caesar Salad Kit (9.25 oz)', size: 9.25, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.99, link: 'https://www.amazon.com/dp/B07B66G7MT' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 2, servingSize: 1, calories: 25, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 5, sodium: 15, sugar: 2, protein: 2, fiber: 2 },
+                },
+            },
+            {
+                brand: '365', variant: 'Organic Classic Caesar Salad Kit (7.8 oz)', size: 7.8, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 5.19, link: 'https://www.amazon.com/dp/B08TZBCD7R' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 2, servingSize: 1, calories: 10, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 2, sodium: 5, sugar: 0.99, protein: 0.99, fiber: 1 },
+                },
+            },
+            {
+                brand: 'Ark Foods', variant: 'Chopped Taco Truck Salad Kit (9 oz)', size: 9, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 4.49, link: 'https://www.amazon.com/dp/B0DJFQ9WJN' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 2.5, servingSize: 1, calories: 180, fat: 14, saturatedFat: 2.5, transFat: 0, cholesterol: 15, carbs: 11, sodium: 200, sugar: 3, protein: 4, fiber: 2 },
+                },
+            },
+            {
+                brand: 'Gotham Greens', variant: 'Caesar Salad Kit (6.35 oz)', size: 6.35, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 5.49, link: 'https://www.amazon.com/dp/B0D84DFBF1' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 390, fat: 33, saturatedFat: 8, transFat: 0, cholesterol: 45, carbs: 14, sodium: 690, sugar: 4, protein: 12, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Kinder's organic wing sauce, per 1 tbsp (17 g).
+    wingSauce: ingredientFactory('Wing Sauce', {
+        products: [
+            {
+                brand: 'Kinder\'s', variant: 'Organic Bourbon Peach BBQ Wing Sauce (15.2 oz)', size: 15.2, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 8.49, link: 'https://www.amazon.com/dp/B0DGHQ81H2' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 25, servingSize: 1, calories: 30, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 7, sodium: 150, sugar: 7, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    kombucha: ingredientFactory('Kombucha', {
+        products: [
+            {
+                brand: 'Health-Ade', variant: 'Organic Berry Lemonade Kombucha (16 fl oz bottle)', size: 1, sizeUnit: u.unit, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 4.19, link: 'https://www.amazon.com/dp/B09RQK2BYQ' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 80, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 17, sodium: 0, sugar: 16, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    tortillaChips: ingredientFactory('Tortilla Chips', {
+        products: [
+            {
+                brand: '365', variant: 'Organic Restaurant Style White Corn Tortilla Chips (14 oz)', size: 14, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 3.99, link: 'https://www.amazon.com/dp/B07NQVC7VR' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 14, servingSize: 1, calories: 140, fat: 7, saturatedFat: 0.5, transFat: 0, cholesterol: 0, carbs: 18, sodium: 65, sugar: 0, protein: 2, fiber: 2 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    sparklingWhiteTea: ingredientFactory('Sparkling White Tea', {
+        products: [
+            {
+                brand: 'TÖST', variant: 'Rosé Ginger & Elderberry Sparkling White Tea (25.4 fl oz)', size: 25.4, sizeUnit: u.fluidOunce,
+                listings: [{ store: stores.wholeFoods, price: 6.99, link: 'https://www.amazon.com/dp/B091GPJRLX' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 3.175, servingSize: 8, calories: 40, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 9, sodium: 0, sugar: 9, protein: 0, fiber: 0 },
+                },
+            },
+            {
+                brand: 'TÖST', variant: 'White Cranberry Ginger & Spice Sparkling White Tea (750 ml)', size: 25.4, sizeUnit: u.fluidOunce,
+                listings: [{ store: stores.wholeFoods, price: 6.99, link: 'https://www.amazon.com/dp/B07GVVRM35' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 3.175, servingSize: 8, calories: 45, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 11, sodium: 0, sugar: 11, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    goodlesMacAndCheese: ingredientFactory('Goodles Assortment', {
+        products: [
+            {
+                brand: 'Goodles', variant: 'Down The Hatch Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0BPTPKKDJ' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 570, sugar: 5, protein: 14, fiber: 8 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Wild Wild Pesto Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0GSHB8Z9J' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 45, sodium: 650, sugar: 4, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Twirly Hot Shot / Hotshot Jackpot Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0GV19GPQC' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 3.5, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 690, sugar: 5, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Twist My Parm Asiago & Parmesan Spirals Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B09Y54W719' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 47, sodium: 630, sugar: 4, protein: 14, fiber: 6 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Vegan Is Believin\' Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.79, link: 'https://www.amazon.com/dp/B0B1SQ2WSY' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 3.5, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 49, sodium: 530, sugar: 3, protein: 12, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Twirly Alfredo Heights Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0GVVKSNSD' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4.5, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 46, sodium: 680, sugar: 3, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Shella Good Aged White Cheddar & Shells Mac (6 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B09RV1ZH11' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2.5, servingSize: 0.4, calories: 260, fat: 4, saturatedFat: 2, transFat: 0, cholesterol: 10, carbs: 46, sodium: 590, sugar: 6, protein: 14, fiber: 6 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Smokey Dokey Mac & Cheese (6 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0CP4M1Y4L' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2.5, servingSize: 0.4, calories: 260, fat: 3.5, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 600, sugar: 5, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Dreamy Creamy Mac & Cheese (5.25 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0DPGP3CGR' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 270, fat: 5, saturatedFat: 2.5, transFat: 0, cholesterol: 15, carbs: 46, sodium: 620, sugar: 3, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Here Comes Truffle Mac & Cheese (6 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 5.79, link: 'https://www.amazon.com/dp/B0BPTXRFRN' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2.5, servingSize: 0.4, calories: 260, fat: 3.5, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 600, sugar: 5, protein: 14, fiber: 7 },
+                },
+            },
+            {
+                brand: 'Goodles', variant: 'Thrilled Cheese Mac & Cheese (listed 6 oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 4.59, link: 'https://www.amazon.com/dp/B0F7RRBKN8' }],
+                nutrition: {
+                    [u.unit.name]: { servings: 2, servingSize: 0.5, calories: 260, fat: 4, saturatedFat: 1.5, transFat: 0, cholesterol: 10, carbs: 47, sodium: 610, sugar: 4, protein: 14, fiber: 7 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    jerky: ingredientFactory('Jerky', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'Krave', variant: 'Wagyu Garlic Truffle Beef Jerky (2.1 oz)', size: 2.1, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 8.29, link: 'https://www.amazon.com/dp/B0D1KLCLP5' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 2, servingSize: 1, calories: 70, fat: 2, saturatedFat: 0.5, transFat: 0, cholesterol: 25, carbs: 2, sodium: 400, sugar: 2, protein: 10, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Archer', variant: 'Original Bison Jerky (2 oz)', size: 2, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 5.61, link: 'https://www.amazon.com/dp/B0CSPQJ6P3' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 1, servingSize: 2, calories: 140, fat: 1, saturatedFat: 0, transFat: 0, cholesterol: 50, carbs: 12, sodium: 770, sugar: 8, protein: 19, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    reducedFatMilk: ingredientFactory('Reduced-Fat (2%) Milk', {
+        products: [
+            {
+                brand: '365', variant: 'Reduced Fat 2% Milk (32 fl oz)', size: 32, sizeUnit: u.fluidOunce,
+                listings: [{ store: stores.wholeFoods, price: 2.29, link: 'https://www.amazon.com/dp/B074VDB4V4' }],
+                nutrition: {
+                    [u.cup.name]: { servings: 4, servingSize: 1, calories: 130, fat: 5, saturatedFat: 3, transFat: 0, cholesterol: 20, carbs: 12, sodium: 130, sugar: 12, protein: 8, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Spindrift sparkling water, one 16 fl oz can per serving.
+    sparklingWater: ingredientFactory('Sparkling Water', {
+        products: [
+            {
+                brand: 'Spindrift', variant: 'Cherry Sparkling Water (16 fl oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 2.29, link: 'https://www.amazon.com/dp/B0HFP56Y6W' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 16, calories: 28, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 6, sodium: 0, sugar: 4, protein: 0, fiber: 0 },
+                },
+            },
+            {
+                brand: 'Spindrift', variant: 'Island Punch Sparkling Water (16 fl oz can)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 2.29, link: 'https://www.amazon.com/dp/B0HFP3327H' }],
+                nutrition: {
+                    [u.fluidOunce.name]: { servings: 1, servingSize: 16, calories: 18, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 4, sodium: 0, sugar: 2, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    greekYogurtDrink: ingredientFactory('Greek Yogurt Drink', {
+        products: [
+            {
+                brand: 'Chobani', variant: 'Lowfat 20g Protein Greek Yogurt Drink, Peaches & Cream (10 fl oz)', size: 1, sizeUnit: u.unit,
+                listings: [{ store: stores.wholeFoods, price: 3.79, link: 'https://www.amazon.com/dp/B0DLZNSM6F' }],
+                nutrition: {
+                    // Label micronutrients: calcium 320 mg, iron 1 mg, potassium 420 mg.
+                    [u.unit.name]: { servings: 1, servingSize: 1, calories: 160, fat: 3, saturatedFat: 2, transFat: 0, cholesterol: 20, carbs: 14, sodium: 115, sugar: 11, protein: 20, fiber: 1, calcium: 320, iron: 1, potassium: 420 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    ham: ingredientFactory('Sliced Ham', {
+        isMeatProduct: true,
+        products: [
+            {
+                brand: 'North Country Smokehouse', variant: 'Organic Applewood Smoked Ham, sliced (6 oz)', size: 6, sizeUnit: u.ounce, organic: true,
+                listings: [{ store: stores.wholeFoods, price: 8.29, link: 'https://www.amazon.com/dp/B07XCXXD8S' }],
+                nutrition: {
+                    [u.ounce.name]: { servings: 3, servingSize: 2, calories: 50, fat: 0.6, saturatedFat: 0.5, transFat: 0, cholesterol: 30, carbs: 1, sodium: 440, sugar: 0, protein: 12, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    raspberry: ingredientFactory('Raspberries', {
+        products: [
+            {
+                brand: 'Whole Foods Market', variant: 'Red Raspberries (12 oz)', size: 12, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 4.99, link: 'https://www.amazon.com/dp/B0029BLMFK' }],
+                nutrition: {
+                    // USDA FDC 167755, Raspberries, raw. 1 cup = 123 g. Folate is DFE.
+                    [u.cup.name]: { servings: 1.38, servingSize: 1, calories: 64, fat: 0.8, saturatedFat: 0.02, transFat: 0, cholesterol: 0, carbs: 15, sodium: 1.2, sugar: 5.44, protein: 1.48, fiber: 8, potassium: 185.7, magnesium: 27.06, calcium: 30.75, iron: 0.8487, zinc: 0.5166, copper: 0.1107, selenium: 0.246, manganese: 0.8241, phosphorus: 35.67, folate: 25.83, thiamin: 0.0394, riboflavin: 0.0467, niacin: 0.7355, vitaminB6: 0.0677, vitaminA: 2.46, vitaminC: 32.226, vitaminE: 1.0701, vitaminK1: 9.594, choline: 15.129 },
+                },
+            },
+        ],
+    }),
+
+    // Product label.
+    salsa: ingredientFactory('Salsa', {
+        products: [
+            {
+                brand: 'Jalapa Jar', variant: 'Medium Brooklyn Blend Salsa (16 oz)', size: 16, sizeUnit: u.ounce,
+                listings: [{ store: stores.wholeFoods, price: 9.49, link: 'https://www.amazon.com/dp/B072YX84R2' }],
+                nutrition: {
+                    [u.tbsp.name]: { servings: 16, servingSize: 2, calories: 10, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 2, sodium: 230, sugar: 1, protein: 0, fiber: 0 },
+                },
+            },
+        ],
+    }),
+
+    superShrooms: ingredientFactory('Super Shrooms', {
+        products: [{
+            brand: 'Blueprint', variant: 'Mushroom coffee', listings: [{ price: 29 }], size: 30, sizeUnit: u.unit,
+            nutrition: scoop(15, 4, 50, 2),
+        }],
+    }),
+
+    // USDA SR Legacy 173430, Butter, unsalted, scaled from per 100 g to 1 tbsp (14.2 g).
+    unsaltedButter: ingredientFactory('Unsalted Butter', {
+        nutrition: {
+            [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 102, fat: 11.52, saturatedFat: 7.29, transFat: 0.47, cholesterol: 30.53, carbs: 0.01, sodium: 2, sugar: 0.01, protein: 0.12, fiber: 0 },
+        },
+    }),
+
+    // Label serving is 2 capsules; stored per 1 capsule so 2 units equal the Supplement Facts.
+    essentialCapsules: blueprintPill('Essential Capsules', 0, 0, { vitaminD: 25, vitaminE: 33.5, thiamin: 0.55, riboflavin: 0.7, niacin: 7.5, vitaminB6: 0.7, folate: 100, vitaminB12: 62.5, biotin: 25, pantothenicAcid: 3, calcium: 25, iodine: 100, zinc: 7.5, selenium: 14, manganese: 0.5, nicotinamideRiboside: 150, broccoliSeedExtract: 100, glucoraphanin: 10, fisetin: 50, luteolin: 50, ubiquinol: 25, lactobacillusAcidophilus: 10, spermidine: 5, boron: 1.5, lithium: 0.5 }),
+    advancedAntioxidants: blueprintPill('Advanced Antioxidants', 0, 0, { vitaminK1: 1500, lycopene: 15, astaxanthin: 12, lutein: 10, vitaminK2Mk4: 5, zeaxanthin: 2, vitaminK2Mk7: 600 }),
+    // Label serving is 2 capsules; stored per 1 capsule.
+    omega3: blueprintPill('Omega-3', 6, 0.675, { totalOmega3: 400, epa: 200, dha: 200 }),
+    ashwagandhaRhodiola: blueprintPill('Ashwagandha + Rhodiola', 0, 0, { rhodiola: 300, rosavins: 9, ashwagandha: 120 }),
+    essentialMicrobiome: blueprintPill('Essential Microbiome', 0, 0, { butyrate: 300, akkermansia: 50 }),
+
+    // USDA FDC 169968, Broccoli, frozen, chopped, unprepared, per 100 g. Folate is DFE.
+    broccoli: ingredientFactory('Broccoli', {
+        products: [{
+            brand: '365', variant: 'Organic Broccoli Florets (frozen, 16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B074H4SHGV' }],
+        }],
+        nutrition: { [u.gram.name]: { servings: 1, servingSize: 100, calories: 26, fat: 0.29, saturatedFat: 0.044, transFat: 0, cholesterol: 0, carbs: 4.78, sodium: 24, sugar: 1.35, protein: 2.81, fiber: 3, potassium: 212, magnesium: 18, calcium: 56, iron: 0.81, zinc: 0.48, copper: 0.038, selenium: 2.8, manganese: 0.294, phosphorus: 50, folate: 67, thiamin: 0.053, riboflavin: 0.096, niacin: 0.47, vitaminB6: 0.13, vitaminA: 52, vitaminC: 56.4, vitaminE: 1.22, vitaminK1: 81.1, choline: 14.9 } },
+    }),
+    // USDA FDC 170398, Cauliflower, frozen, unprepared, per 100 g. Folate is DFE.
+    cauliflower: ingredientFactory('Cauliflower', {
+        products: [{
+            brand: '365', variant: 'Organic Cauliflower (frozen, 16 oz)', size: 16, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B074H5HG49' }],
+        }],
+        nutrition: { [u.gram.name]: { servings: 1, servingSize: 100, calories: 24, fat: 0.27, saturatedFat: 0.041, transFat: 0, cholesterol: 0, carbs: 4.68, sodium: 24, sugar: 2.22, protein: 2.01, fiber: 2.3, potassium: 193, magnesium: 12, calcium: 22, iron: 0.54, zinc: 0.17, copper: 0.031, selenium: 0.8, manganese: 0.197, phosphorus: 35, folate: 64, thiamin: 0.051, riboflavin: 0.07, niacin: 0.429, vitaminB6: 0.123, vitaminA: 1, vitaminC: 48.8, vitaminE: 0.07, vitaminK1: 14.8, choline: 41.9 } },
+    }),
+    // USDA FDC 169242, Mushrooms, shiitake, raw, per 100 g. Saturated fat, cholesterol, vitamin A, vitamin C, vitamin E, vitamin K, and choline are not reported. Folate is DFE.
+    shiitakeMushroom: ingredientFactory('Shiitake Mushroom', {
+        products: [{
+            brand: 'Woodstock', variant: 'Organic Shiitake (frozen, 10 oz)', size: 10, sizeUnit: u.ounce, organic: true,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B0789F6D16' }],
+        }],
+        nutrition: { [u.gram.name]: { servings: 1, servingSize: 100, calories: 34, fat: 0.49, transFat: 0, carbs: 6.79, sodium: 9, sugar: 2.38, protein: 2.24, fiber: 2.5, potassium: 304, magnesium: 20, calcium: 2, iron: 0.41, zinc: 1.03, copper: 0.142, selenium: 5.7, manganese: 0.23, phosphorus: 112, folate: 13, thiamin: 0.015, riboflavin: 0.217, niacin: 3.88, vitaminB6: 0.293 } },
+    }),
+    // USDA FDC 169231, Ginger root, raw, per 100 g. Folate is DFE.
+    gingerRoot: ingredientFactory('Ginger Root', {
+        products: [{
+            brand: 'Organic', variant: 'Organic Ginger Root', size: 1, sizeUnit: u.unit, organic: true,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B0C6V3416T' }],
+        }],
+        nutrition: { [u.gram.name]: { servings: 1, servingSize: 100, calories: 80, fat: 0.75, saturatedFat: 0.203, transFat: 0, cholesterol: 0, carbs: 17.8, sodium: 13, sugar: 1.7, protein: 1.82, fiber: 2, potassium: 415, magnesium: 43, calcium: 16, iron: 0.6, zinc: 0.34, copper: 0.226, selenium: 0.7, manganese: 0.229, phosphorus: 34, folate: 11, thiamin: 0.025, riboflavin: 0.034, niacin: 0.75, vitaminB6: 0.16, vitaminC: 5, vitaminE: 0.26, vitaminK1: 0.1, choline: 28.8 } },
+    }),
+    // USDA FDC 168155, Limes, raw. 1 fruit (2" dia) = 67 g. Folate is DFE.
+    lime: ingredientFactory('Lime', {
+        products: [{
+            brand: 'Whole Foods Market', variant: 'Lime Regular Conventional, 1 Each', size: 1, sizeUnit: u.unit,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B07811WM8Z' }],
+        }],
+        nutrition: { [u.unit.name]: { servings: 1, servingSize: 1, calories: 20.1, fat: 0.134, saturatedFat: 0.01474, transFat: 0, cholesterol: 0, carbs: 7.035, sodium: 1.34, sugar: 1.1323, protein: 0.469, fiber: 1.876, potassium: 68.34, magnesium: 4.02, calcium: 22.11, iron: 0.402, zinc: 0.0737, copper: 0.0436, selenium: 0.268, manganese: 0.0054, phosphorus: 12.06, folate: 5.36, thiamin: 0.0201, riboflavin: 0.0134, niacin: 0.134, vitaminB6: 0.0288, vitaminA: 1.34, vitaminC: 19.497, vitaminE: 0.1474, vitaminK1: 0.402, choline: 3.417 } },
+    }),
+    // USDA FDC 173469, Vinegar, cider. 1 tbsp = 14.9 g. Folate is DFE.
+    appleCiderVinegar: ingredientFactory('Apple Cider Vinegar', {
+        products: [{
+            brand: '365', variant: 'Organic Raw Apple Cider Vinegar (16 fl oz)', size: 16, sizeUnit: u.fluidOunce, organic: true,
+            listings: [
+                { store: stores.wholeFoods, price: 3.28, link: 'https://www.amazon.com/dp/B07NRSPWL2' },
+                { store: stores.amazon, price: 3.12, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B07NRSPWL2' },
+            ],
+        }],
+        nutrition: { [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 3.129, fat: 0, saturatedFat: 0, transFat: 0, cholesterol: 0, carbs: 0.13857, sodium: 0.745, sugar: 0.0596, protein: 0, fiber: 0, potassium: 10.877, magnesium: 0.745, calcium: 1.043, iron: 0.0298, zinc: 0.006, copper: 0.0012, selenium: 0.0149, manganese: 0.0371, phosphorus: 1.192 } },
+    }),
+
+    // USDA FDC 170569, Nuts, brazilnuts, dried, unblanched. 1 kernel = 5 g. Folate is DFE. Trans fat is not reported. Vitamin A and vitamin K are reported as 0.
+    brazilNut: ingredientFactory('Brazil Nuts', {
+        products: [{
+            brand: 'Aurora', variant: 'Raw Brazil Nuts (6.75 oz)', size: 6.75, sizeUnit: u.ounce,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B09P5YFLHB' }],
+        }, {
+            // NOW label differs mainly in selenium (59 mcg per 5 nuts) and nut weight. USDA stays the nutrition basis.
+            brand: 'NOW Foods', variant: 'Organic Raw Brazil Nuts (10 oz)', size: 10, sizeUnit: u.ounce, organic: true,
+            listings: [
+                { store: stores.amazon, price: 11.99, link: 'https://www.amazon.com/dp/B00CJDX558' },
+                { store: stores.amazon, price: 11.39, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B00CJDX558' },
+            ],
+        }],
+        nutrition: { [u.unit.name]: { servings: 1, servingSize: 1, calories: 32.95, fat: 3.355, saturatedFat: 0.805, cholesterol: 0, carbs: 0.585, sodium: 0.15, sugar: 0.1165, protein: 0.715, fiber: 0.375, potassium: 32.95, magnesium: 18.8, calcium: 8, iron: 0.1215, zinc: 0.203, copper: 0.087, selenium: 96, manganese: 0.061, phosphorus: 36.25, folate: 1.1, thiamin: 0.0308, riboflavin: 0.0018, niacin: 0.0147, vitaminB6: 0.005, vitaminC: 0.035, vitaminE: 0.2825, choline: 1.44 } },
+    }),
+
+    // USDA FDC 170556, Seeds, pumpkin and squash seed kernels, dried. 1 cup = 129 g, so 1 tbsp = 8.0625 g and 1/4 cup = 32.25 g. Folate is DFE.
+    pumpkinSeed: ingredientFactory('Pumpkin Seeds (Pepitas)', {
+        products: [{
+            brand: '365', variant: 'Organic Pumpkin Seeds (8 oz)', size: 8, sizeUnit: u.ounce, organic: true,
+            listings: [
+                { store: stores.wholeFoods, price: 4.99, link: 'https://www.amazon.com/dp/B07GL6JLZY' },
+                { store: stores.amazon, price: 4.74, subscribeAndSave: true, link: 'https://www.amazon.com/dp/B07GL6JLZY' },
+            ],
+        }],
+        nutrition: {
+            [u.tbsp.name]: { servings: 1, servingSize: 1, calories: 45.0694, fat: 3.9506, saturatedFat: 0.6982, transFat: 0.0052, cholesterol: 0, carbs: 0.8627, sodium: 0.5644, sugar: 0.1129, protein: 2.4349, fiber: 0.4838, potassium: 65.2256, magnesium: 47.73, calcium: 3.7088, iron: 0.7111, zinc: 0.6297, copper: 0.108, selenium: 0.7579, manganese: 0.366, phosphorus: 99.1688, folate: 4.6762, thiamin: 0.022, riboflavin: 0.0123, niacin: 0.4023, vitaminB6: 0.0115, vitaminA: 0.0806, vitaminC: 0.1532, vitaminE: 0.1758, vitaminK1: 0.5886, choline: 5.0794 },
+            [u.cup.name]: { servings: 1, servingSize: 0.25, calories: 180.2775, fat: 15.8025, saturatedFat: 2.7929, transFat: 0.0206, cholesterol: 0, carbs: 3.4507, sodium: 2.2575, sugar: 0.4515, protein: 9.7395, fiber: 1.935, potassium: 260.9025, magnesium: 190.92, calcium: 14.835, iron: 2.8445, zinc: 2.5187, copper: 0.4322, selenium: 3.0315, manganese: 1.4641, phosphorus: 396.675, folate: 18.705, thiamin: 0.088, riboflavin: 0.0493, niacin: 1.6093, vitaminB6: 0.0461, vitaminA: 0.3225, vitaminC: 0.6128, vitaminE: 0.7031, vitaminK1: 2.3542, choline: 20.3175 },
+        },
+    }),
+
+    // USDA FDC 167746, Lemons, raw, without peel. 1 fruit (2-1/8" dia) = 58 g, the NLEA fruit. Folate is DFE. Vitamin K is reported as 0.
+    lemon: ingredientFactory('Lemon', {
+        products: [{
+            brand: 'Whole Foods Market', variant: 'Lemon, 1 Count', size: 1, sizeUnit: u.unit,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B001L1KRNC' }],
+            nutrition: {
+                [u.unit.name]: { servings: 1, servingSize: 1, calories: 16.82, fat: 0.174, saturatedFat: 0.0226, transFat: 0, cholesterol: 0, carbs: 5.4056, sodium: 1.16, sugar: 1.45, protein: 0.638, fiber: 1.624, potassium: 80.04, magnesium: 4.64, calcium: 15.08, iron: 0.348, zinc: 0.0348, copper: 0.0215, selenium: 0.232, manganese: 0.0174, phosphorus: 9.28, folate: 6.38, thiamin: 0.0232, riboflavin: 0.0116, niacin: 0.058, vitaminB6: 0.0464, vitaminA: 0.58, vitaminC: 30.74, vitaminE: 0.087, vitaminK1: 0, choline: 2.958 },
+            },
+        }],
+    }),
+
+    // USDA FDC 168568, Carrots, baby, raw, per 100 g. Folate is DFE. Vitamin E is not reported.
+    babyCarrot: ingredientFactory('Baby Carrots', {
+        products: [{
+            brand: 'Whole Foods Market', variant: 'Baby Carrots, Cut & Peeled (16 oz)', size: 16, sizeUnit: u.ounce,
+            listings: [{ store: stores.wholeFoods, link: 'https://www.amazon.com/dp/B00AR0KKLM' }],
+            nutrition: {
+                [u.ounce.name]: { servings: 16, servingSize: 1, calories: 9.9223, fat: 0.0369, saturatedFat: 0.0065, transFat: 0, cholesterol: 0, carbs: 2.336, sodium: 22.1126, sugar: 1.3494, protein: 0.1814, fiber: 0.8221, potassium: 67.1884, magnesium: 2.835, calcium: 9.0718, iron: 0.2523, zinc: 0.0482, copper: 0.0283, selenium: 0.2551, manganese: 0.0428, phosphorus: 7.9379, folate: 7.6544, thiamin: 0.0085, riboflavin: 0.0102, niacin: 0.1576, vitaminB6: 0.0298, vitaminA: 195.6117, vitaminC: 0.7371, vitaminK1: 2.6649, choline: 2.1262 },
+            },
+        }],
+    }),
+
 };
 
 // RECIPES
-registerGroup('Breakfast', [
-    withPlan(createRecipe('blueprint-smoothie', 'Blueprint Smoothie (Nutribullet, 1 serving)', (() => {
+const blueprintSmoothie = withPlan(createRecipe('blueprint-smoothie', 'Blueprint Smoothie', (() => {
         const mixer = e.bulletMixer();
-        const bag = e.siliconeBag('OXO silicone bag');
         const knife = e.knife();
         const board = e.cuttingBoard();
-        const MACADAMIA_MILK = i.macadamiaNutMilk(1.25, u.cup);
+        const MACADAMIA_MILK = i.macadamiaNutMilk(1.75, u.cup);
         const MACADAMIA_NUT  = i.macadamiaNut(0.25, u.cup);
-        const CHERRY         = i.cherry(3, u.unit);
-        const BERRY_BLEND    = i.antiOxidantBerryBlend(0.5, u.cup);
-        const KALE           = i.kale(0.5, u.cup);
-        const SPINACH        = i.spinach(0.25, u.cup);
+        // Frozen weights from each label serving. Cherries: 3/15 cup × 140 g. Kale: ½ × 85 g / 1⅓ cup. Spinach: ¼ × 85 g / ¾ cup. Berry blend: ½ × 140 g.
+        const CHERRY         = i.cherry(28, u.gram);
+        const BERRY_BLEND    = i.antiOxidantBerryBlend(70, u.gram);
+        const KALE           = i.kale(31.875, u.gram);
+        const SPINACH        = i.spinach(85 / 3, u.gram);
         const CELERY         = i.celery(1, u.unit);
         const BANANA         = i.banana(1, u.unit);
         const LEMON          = i.lemonJuice(2, u.tbsp);
@@ -5096,120 +9110,34 @@ registerGroup('Breakfast', [
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
 
-        s(info(`One ${bag.name} is one serving of produce only. For the week, repeat the tray-freeze and flat-bag steps once per smoothie. Keep ${formatIngredient(MACADAMIA_NUT)}, ${formatIngredient(NIBS)}, ${formatIngredient(CHIA)}, and ${formatIngredient(HEMP)} out of the freezer, pre-portioned into a small pantry jar, one serving per jar.`));
+        s(info(`Use ${formatIngredient(MACADAMIA_MILK)} (1.75–2 cups liquid) so chia does not gel the smoothie into pudding overnight. Batch-blend ×4 or ×5, pour into single-serve jars with about 1 inch of headspace, freeze, and move one jar to the fridge overnight to thaw. Shake and drink, with no daily blending. Or blend fresh from pre-mixed dry ingredients plus loose frozen berries and cherries. Keep ${formatIngredient(MACADAMIA_NUT)}, ${formatIngredient(NIBS)}, ${formatIngredient(CHIA)}, and ${formatIngredient(HEMP)} pre-portioned in a pantry jar.`));
         s(prepOnly(`Slice ${formatIngredient(BANANA)}`, {
             ingredients: [BANANA], equipment: [knife.name, board.name],
         }));
-        s(prepOnly(`Pat ${formatIngredient(KALE)}, ${formatIngredient(SPINACH)}, and ${formatIngredient(CELERY)} dry`, {
-            ingredients: [KALE, SPINACH, CELERY],
+        s(prepOnly(`Weigh frozen ${formatIngredient(KALE)}, ${formatIngredient(SPINACH)}, ${formatIngredient(BERRY_BLEND)}, and ${formatIngredient(CHERRY)}`, {
+            ingredients: [KALE, SPINACH, BERRY_BLEND, CHERRY],
+        }));
+        s(prepOnly(`Pat ${formatIngredient(CELERY)} dry. Use frozen ${formatIngredient(KALE)} and frozen ${formatIngredient(SPINACH)}`, {
+            ingredients: [CELERY, KALE, SPINACH],
         }));
         s(prepOnly(`Chop ${formatIngredient(CELERY)} into about ½-inch pieces`, {
             ingredients: [CELERY], equipment: [knife.name, board.name],
         }));
-        s(prepOnly(`Line a sheet pan with parchment and spread ${formatIngredient(BANANA)}, ${formatIngredient(CHERRY)}, and ${formatIngredient(BERRY_BLEND)} in a single layer so the pieces do not touch`, {
-            ingredients: [BANANA, CHERRY, BERRY_BLEND], equipment: ['sheet pan'],
-        }));
-        const freezeTray = Timer.set(1, 'h', 'Freeze the fruit on the tray until the pieces are firm and separate', {
-            equipment: ['sheet pan'], ingredients: [BANANA, CHERRY, BERRY_BLEND],
-        });
-        freezeTray.prep = true;
-        freezeTray.prepOnly = true;
-        s(freezeTray);
-        const bagPrep = bag.add(FROZEN_PACK);
-        bagPrep.prep = true;
-        bagPrep.prepOnly = true;
-        s(bagPrep);
-        s(prepOnly(`Press the air out of the ${bag.name}, seal it, and freeze it flat`, {
-            equipment: [bag.name],
+        s(prepOnly(`For batch prep, freeze ${formatIngredient(BANANA)} and ${formatIngredient(CELERY)} loose, and keep ${formatIngredient(CHERRY)}, ${formatIngredient(BERRY_BLEND)}, ${formatIngredient(KALE)}, and ${formatIngredient(SPINACH)} frozen, or blend now and freeze in jars`, {
+            ingredients: [BANANA, CHERRY, BERRY_BLEND, KALE, SPINACH, CELERY],
         }));
 
         s(mixer.add([MACADAMIA_MILK, MACADAMIA_NUT, LEMON, NIBS, CHIA, HEMP, VANILLA]));
         s(mixer.mix());
-        s(instruction(`Snap the flat ${bag.name} apart by hand so the frozen pack breaks into pieces`, {
-            equipment: [bag.name],
-        }));
-        s(bag.transfer(mixer, FROZEN_PACK));
-        s(Timer.set(4, 'm', 'Let the frozen pack sit in the cup (3–5 min)', { equipment: [mixer.name] }));
+        s(mixer.add(FROZEN_PACK));
+        s(Timer.set(4, 'm', 'Let the frozen fruit sit in the cup (3–5 min)', { equipment: [mixer.name] }));
         s(mixer.mix());
 
         return steps;
-    })(), undefined, 8), { planMinutes: 8, portable: false, prepMinutes: 75 }),
-    withPlan(createRecipe('blueprint-smoothie-nuwave', 'Blueprint Smoothie (Nuwave) (x2)', (() => {
-        const mixer = e.bulletMixer();
-        const bagA = e.siliconeBag('OXO silicone bag 1');
-        const bagB = e.siliconeBag('OXO silicone bag 2');
-        const knife = e.knife();
-        const board = e.cuttingBoard();
-        const MACADAMIA_MILK = i.macadamiaNutMilk(2.5, u.cup);
-        const MACADAMIA_NUT  = i.macadamiaNut(0.5, u.cup);
-        const LEMON          = i.lemonJuice(4, u.tbsp);
-        const NIBS           = i.cocoaNibs(2, u.tsp);
-        const CHIA           = i.chiaSeed(2, u.tsp);
-        const HEMP           = i.hempSeed(2, u.tbsp);
-        const VANILLA        = i.vanillaExtract(0.5, u.tsp);
-        const BANANA_A = i.banana(1, u.unit);
-        const BANANA_B = i.banana(1, u.unit);
-        const CHERRY_A = i.cherry(3, u.unit);
-        const CHERRY_B = i.cherry(3, u.unit);
-        const BERRY_A  = i.antiOxidantBerryBlend(0.5, u.cup);
-        const BERRY_B  = i.antiOxidantBerryBlend(0.5, u.cup);
-        const KALE_A   = i.kale(0.5, u.cup);
-        const KALE_B   = i.kale(0.5, u.cup);
-        const SPINACH_A = i.spinach(0.25, u.cup);
-        const SPINACH_B = i.spinach(0.25, u.cup);
-        const CELERY_A = i.celery(1, u.unit);
-        const CELERY_B = i.celery(1, u.unit);
-        const PACK_A = [BANANA_A, CHERRY_A, BERRY_A, KALE_A, SPINACH_A, CELERY_A];
-        const PACK_B = [BANANA_B, CHERRY_B, BERRY_B, KALE_B, SPINACH_B, CELERY_B];
-        /** @type {Step[]} */
-        const steps = [];
-        /** @param {...Step} newSteps */
-        const s = (...newSteps) => steps.push(...newSteps);
+    })(), undefined, 8), { planMinutes: 8, portable: false, prepMinutes: 15, scalable: true });
 
-        s(info(`Use two ${bagA.name.replace(' 1', '')}s, one serving of produce in each, not one double bag. For the week, repeat the tray-freeze and flat-bag steps once per smoothie. Keep the macadamia nuts, cocoa nibs, chia, and hemp out of the freezer and pre-portion one serving of them into a small pantry jar.`));
-        s(prepOnly(`Slice ${formatIngredient(BANANA_A)} for each bag`, {
-            ingredients: [BANANA_A, BANANA_B], equipment: [knife.name, board.name],
-        }));
-        s(prepOnly(`Pat ${formatIngredient(KALE_A)}, ${formatIngredient(SPINACH_A)}, and ${formatIngredient(CELERY_A)} dry for each bag`, {
-            ingredients: [KALE_A, KALE_B, SPINACH_A, SPINACH_B, CELERY_A, CELERY_B],
-        }));
-        s(prepOnly(`Chop ${formatIngredient(CELERY_A)} into about ½-inch pieces for each bag`, {
-            ingredients: [CELERY_A, CELERY_B], equipment: [knife.name, board.name],
-        }));
-        s(prepOnly(`Line a sheet pan with parchment and spread ${formatIngredient(BANANA_A)}, ${formatIngredient(CHERRY_A)}, and ${formatIngredient(BERRY_A)} per bag in a single layer so the pieces do not touch`, {
-            ingredients: [BANANA_A, BANANA_B, CHERRY_A, CHERRY_B, BERRY_A, BERRY_B], equipment: ['sheet pan'],
-        }));
-        const freezeTray = Timer.set(1, 'h', 'Freeze the fruit on the tray until the pieces are firm and separate', {
-            equipment: ['sheet pan'],
-            ingredients: [BANANA_A, BANANA_B, CHERRY_A, CHERRY_B, BERRY_A, BERRY_B],
-        });
-        freezeTray.prep = true;
-        freezeTray.prepOnly = true;
-        s(freezeTray);
-        const bagPrepA = bagA.add(PACK_A);
-        bagPrepA.prep = true;
-        bagPrepA.prepOnly = true;
-        s(bagPrepA);
-        const bagPrepB = bagB.add(PACK_B);
-        bagPrepB.prep = true;
-        bagPrepB.prepOnly = true;
-        s(bagPrepB);
-        s(prepOnly(`Press the air out of ${bagA.name} and ${bagB.name}, seal them, and freeze each bag flat`, {
-            equipment: [bagA.name, bagB.name],
-        }));
-
-        s(mixer.add([MACADAMIA_MILK, MACADAMIA_NUT, LEMON, NIBS, CHIA, HEMP, VANILLA]));
-        s(Timer.set(90, 's', 'Use Nut Milk setting', { equipment: [mixer.name], ingredients: [MACADAMIA_MILK] }));
-        s(instruction(`Snap ${bagA.name} and ${bagB.name} apart by hand so each frozen pack breaks into pieces`, {
-            equipment: [bagA.name, bagB.name],
-        }));
-        s(bagA.transfer(mixer, PACK_A));
-        s(bagB.transfer(mixer, PACK_B));
-        s(Timer.set(4, 'm', 'Let the frozen packs sit in the cup (3–5 min)', { equipment: [mixer.name] }));
-        s(mixer.mix());
-
-        return steps;
-    })(), undefined, 8), { planMinutes: 8, portable: false, prepMinutes: 75 }),
+registerGroup('Breakfast', [
+    blueprintSmoothie,
     withPlan(createRecipe('instant-oatmeal-maple-brown-sugar', 'Instant Oatmeal (Maple & Brown Sugar, Lower Sugar)', (() => {
         const bowl   = e.bowl();
         const kettle = e.kettle();
@@ -5228,7 +9156,7 @@ registerGroup('Breakfast', [
         s(Timer.set(60, 's', 'Let sit', { equipment: [bowl.name] }));
 
         return steps;
-    })()), { planMinutes: 5, portable: false }),
+    })()), { planMinutes: 5, portable: false, scalable: true }),
     withPlan(createRecipe('scrambled-eggs', 'Scrambled Eggs (NuWave, Stainless Steel)', (() => {
         const bowl = e.bowl();
         const pan  = e.pan();
@@ -5246,13 +9174,13 @@ registerGroup('Breakfast', [
         const WHISKED = bowl.result;
         const EGG     = i.egg(3, u.unit);
 
-        s(pan.preheat(300));
+        s(pan.preheat(300, 700));
         s(instruction('Flick a wet finger at the pan to test - the droplet should bead and skitter rather than vanish instantly. If it violently sprays everywhere, the pan is too hot - lower the temperature briefly', { equipment: [pan.name] }));
         const OIL         = i.oliveOil(1.5, u.tsp);
         s(pan.addOil(OIL));
         s(pan.heatUp(OIL));
 
-        s(pan.setTemp(250));
+        s(pan.setTemp(250, 700));
         s(bowl.transfer(pan, [WHISKED]));
         s(Timer.set(18, 's', "Don't touch - let the bottom begin to set", { equipment: [pan.name], ingredients: [WHISKED] }));
         s(instruction(`Gently push the cooked ${formatIngredient(WHISKED)} toward the center with a silicone spatula, tilting the pan so uncooked egg runs into the empty areas`, { equipment: [pan.name], ingredients: [WHISKED, EGG] }));
@@ -5364,6 +9292,7 @@ withPlan(createRecipe(
         }));
         s(Timer.set(2, 'h', 'Refrigerate for at least 2 hours', { equipment: [pan.name] }));
         s(instruction('Cut into 10 equal bars'));
+        s(useByLabel(14));
         s(info('No baking needed. Since the bars use water, not milk, they stay shelf-stable. If they are soft, chill them longer before cutting.'));
 
         return steps;
@@ -5494,6 +9423,7 @@ registerRecipe(withPlan(createRecipe(
             ingredients: [BLENDED],
         }));
         s(instruction('Taste and adjust seasoning if needed, then cap and refrigerate'));
+        s(useByLabel(14));
         return steps;
     })(),
     'Sauces',
@@ -5525,8 +9455,8 @@ registerGroup('Dinner', [
         return steps;
     })()), { planMinutes: 10, portable: false }),
     // Cheddy Mac box: 6 cups water, cook 8–9 minutes, 1/4 cup low-fat milk,
-    // optional 2 Tbsp butter, then the cheese packet. Water here is 20 ounces at 575°F.
-    withPlan(createRecipe('goodles-noodles', 'Goodles Noodles (Cheddy Mac)', (() => {
+    // optional 2 Tbsp butter, then the cheese packet. Water here is 32 ounces (4 cups).
+    withPlan(createRecipe('goodles-noodles', 'Goodles Cheddy Mac', (() => {
         const pot = e.pot();
         const colander = e.colander();
         /** @type {Step[]} */
@@ -5534,19 +9464,18 @@ registerGroup('Dinner', [
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
 
-        const WATER = i.water(20, u.ounce);
+        const WATER = i.water(32, u.ounce);
         const GOODLES = i.goodlesCheddyMac(1, u.unit);
         const MILK = i.lowFatMilk(0.25, u.cup);
-        const BUTTER = i.saltedButter(2, u.tbsp);
+        const BUTTER = i.unsaltedButter(2, u.tbsp);
 
-        s(info('Cheddy Mac box directions boil the macaroni in 6 cups of water for 8–9 minutes, then stir in 1/4 cup low-fat milk and the cheese packet. This recipe uses 20 ounces of water. The box lists 2 Tbsp butter as optional for richer flavor, and this recipe includes it. The box does not season the boiling water.', {
+        s(info('Cheddy Mac box directions boil the macaroni in 6 cups of water for 8–9 minutes, then stir in 1/4 cup low-fat milk and the cheese packet. This recipe uses 32 ounces (4 cups) of water. The box lists 2 Tbsp butter as optional for richer flavor, and this recipe includes it. The box does not season the boiling water.', {
             ingredients: [WATER, MILK, BUTTER],
         }));
         s(pot.add([WATER]));
-        s(pot.boilWater(575, 20));
+        s(pot.boilWater(575, 32));
         s(pot.add([[GOODLES, 'macaroni only; set the cheese packet aside']]));
-        s(pot.cook('Cook the macaroni, stirring occasionally', time.minutes(9)));
-        s(Timer.gate('Has the macaroni cooked 8–9 minutes?', 1, 'm', { equipment: [pot.name], ingredients: [GOODLES] }));
+        s(...pot.cookWithPeriodicStirs('Cook the macaroni, stirring occasionally', time.minutes(9), 3));
         s(instruction(`Drain ${formatIngredient(GOODLES)} in the colander, without rinsing, and return the macaroni to the pot.`, {
             equipment: [pot.name, colander.name],
             ingredients: [GOODLES],
@@ -5556,13 +9485,57 @@ registerGroup('Dinner', [
             BUTTER,
             [GOODLES, 'cheese packet'],
         ]));
-        s(instruction(`Stir ${formatIngredient(MILK)}, ${formatIngredient(BUTTER)}, and the cheese packet from ${formatIngredient(GOODLES)} until it is smooth and creamy`, {
-            equipment: [pot.name],
-            ingredients: [GOODLES, MILK, BUTTER],
-        }));
+        s(pot.stirWithSpatula({ ingredients: [GOODLES, MILK, BUTTER] }));
 
         return steps;
     })()), { planMinutes: 15, portable: false }),
+    withPlan(createRecipe('nuwave-ribeye-steak', 'NuWave Ribeye Steak', (() => {
+        const pan = e.pan();
+        const board = e.cuttingBoard();
+        /** @type {Step[]} */
+        const steps = [];
+        /** @param {...Step} newSteps */
+        const s = (...newSteps) => steps.push(...newSteps);
+
+        const STEAK = i.beefSteak(18, u.ounce);
+        STEAK.defaultVariant = 'Boneless Ribeye Steak (fresh, sold by lb)';
+        const OIL = i.avocadoOil(1, u.tbsp);
+        const BUTTER = i.unsaltedButter(2, u.tbsp);
+        const SALT = i.seaSalt(1, u.tsp);
+        const PEPPER = i.blackPepper(0.5, u.tsp);
+        const GARLIC = i.garlicClove(2, u.unit);
+        const ROSEMARY = i.rosemary(1, u.tsp);
+        const THYME = i.thyme(1, u.tsp);
+
+        s(info('One 18 oz boneless ribeye, 1 serving. Sear on the NuWave at 1500W, then baste at 700W. Optional garlic, rosemary, and thyme go in with the butter.', {
+            ingredients: [STEAK, OIL, BUTTER, SALT, PEPPER],
+        }));
+        s(instruction(`Pat ${formatIngredient(STEAK)} completely dry and season generously on all sides with ${formatIngredient(SALT)} and ${formatIngredient(PEPPER)}`, {
+            ingredients: [STEAK, SALT, PEPPER], equipment: [board.name],
+        }));
+        s(pan.preheat(450, 1500));
+        s(pan.addOil(OIL));
+        s(pan.add([[STEAK, 'lay away from you']]));
+        s(pan.cook('Sear side 1, untouched', time.minutes(3), 450, 1500));
+        s(pan.flip());
+        s(pan.cook('Sear side 2', time.minutes(3), 450, 1500));
+        s(instruction(`Hold the thick fat edge of ${formatIngredient(STEAK)} against ${pan.name} for about 30 seconds with tongs to render`, {
+            ingredients: [STEAK], equipment: [pan.name],
+        }));
+        s(pan.setTemp(325, 700));
+        s(pan.add([
+            BUTTER,
+            [GARLIC, 'optional'],
+            [ROSEMARY, 'optional'],
+            [THYME, 'optional'],
+        ]));
+        s(pan.cook('Baste with the foaming butter', time.minutes(2), 325, 700));
+        s(Timer.gate('Is the steak at 125–128°F for medium-rare, or 135–138°F for medium?', 30, 's', { ingredients: [STEAK], equipment: [pan.name] }));
+        s(Timer.set(10, 'm', `Rest ${STEAK.name} on a cutting board before slicing against the grain`, { ingredients: [STEAK], equipment: [board.name] }));
+        s(instruction(`Slice ${formatIngredient(STEAK)} against the grain`, { ingredients: [STEAK], equipment: [board.name] }));
+
+        return steps;
+    })()), { planMinutes: 25, portable: false }),
     createRecipe('breaded-mushrooms', 'Breaded Mushrooms', (() => {
         const pankoPan     = e.pan('panko pan');
         const pankoBowl    = e.bowl('panko bowl');
@@ -5617,7 +9590,8 @@ registerGroup('Dinner', [
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
 
-        s(oven.preheat(450));
+        const preheat = oven.preheat(450);
+        s(preheat);
         s(instruction('Place sheet pan in oven while it preheats', { equipment: ['oven', 'sheet pan'] }));
         s(bowl.add([
             [CARROTS, 'peeled, cut lengthwise or into thick diagonals'],
@@ -5629,14 +9603,19 @@ registerGroup('Dinner', [
             i.thyme(2, u.tsp),
         ]));
         s(bowl.mix());
-        s(instruction(`Carefully spread ${formatIngredient(CARROTS)}, ${formatIngredient(BELLA_MUSHROOMS)}, and ${formatIngredient(YELLOW_ONION)} onto the hot sheet pan in a single layer, leaving space between pieces`, {
-            equipment: ['sheet pan'],
+        const spread = instruction(`Carefully spread ${formatIngredient(CARROTS)}, ${formatIngredient(BELLA_MUSHROOMS)}, and ${formatIngredient(YELLOW_ONION)} onto the hot sheet pan in a single layer, leaving space between pieces`, {
+            equipment: [bowl.name, 'sheet pan'],
             ingredients: [CARROTS, BELLA_MUSHROOMS, YELLOW_ONION],
-        }));
-        s(Timer.set(20, 'm', 'Roast - do not move'));
-        s(instruction(`Flip ${formatIngredient(CARROTS)}, ${formatIngredient(BELLA_MUSHROOMS)}, and ${formatIngredient(YELLOW_ONION)} on the sheet pan`, { equipment: ['sheet pan'], ingredients: [CARROTS, BELLA_MUSHROOMS, YELLOW_ONION] }));
-        s(Timer.set(17, 'm', 'Roast until carrots are caramelized, mushrooms deeply browned, onions soft with crispy tips', { equipment: ['sheet pan'], ingredients: [CARROTS, BELLA_MUSHROOMS, YELLOW_ONION] }));
-        s(Timer.set(5, 'm', 'Rest vegetables before serving'));
+        });
+        s(spread);
+        const firstRoast = Timer.set(20, 'm', 'Roast - do not move').waitFor(preheat, spread);
+        s(firstRoast);
+        s(instruction(`Flip ${formatIngredient(CARROTS)}, ${formatIngredient(BELLA_MUSHROOMS)}, and ${formatIngredient(YELLOW_ONION)} on the sheet pan`, { equipment: ['sheet pan'], ingredients: [CARROTS, BELLA_MUSHROOMS, YELLOW_ONION] }).waitFor(firstRoast));
+        const finalRoast = Timer.set(17, 'm', 'Roast until carrots are caramelized, mushrooms deeply browned, onions soft with crispy tips', { equipment: ['sheet pan'], ingredients: [CARROTS, BELLA_MUSHROOMS, YELLOW_ONION] }).waitFor(firstRoast);
+        s(finalRoast);
+        const rest = Timer.set(5, 'm', 'Rest vegetables before serving').waitFor(finalRoast);
+        s(rest);
+        s(createStep({ type: 'cleanup', text: 'Clean and put away the sheet pan', equipment: ['sheet pan'] }).waitFor(rest));
 
         return steps;
     })(), undefined, 45),
@@ -5649,17 +9628,17 @@ registerGroup('Dinner', [
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
 
-        s(pan.preheat(350));
+        s(pan.preheat(350, 700));
         s(pan.add([
             i.avocadoOil(1, u.spray),
             [SAUSAGES, 'add in a single layer'],
         ]));
-        s(pan.cook('Sear first side, uncovered - golden crust, no lid', time.minutes(5), 325));
+        s(pan.cook('Sear first side, uncovered - golden crust, no lid', time.minutes(5), 325, 700));
         s(pan.flip());
-        s(pan.cook('Sear second side, uncovered - golden crust, no lid', time.minutes(5), 325));
+        s(pan.cook('Sear second side, uncovered - golden crust, no lid', time.minutes(5), 325, 700));
         s(instruction(`Cover the pan with the lid over ${formatIngredient(SAUSAGES)}`, { equipment: [pan.name], ingredients: [SAUSAGES] }));
-        s(pan.cook('Cook with the lid on until the sausages reach 165°F in the center', time.minutes(6), 325));
-        s(Timer.gate('Are the sausages at least 165°F in the center?', 2, 'm', { ingredients: [SAUSAGES], equipment: [pan.name] }));
+        s(pan.cook(`Cook with the lid on until the sausages reach ${donenessTemps.chicken} in the center`, time.minutes(6), 325, 700));
+        s(Timer.gate('Are the sausages at least {temp} in the center?', 2, 'm', { doneness: 'chicken', ingredients: [SAUSAGES], equipment: [pan.name] }));
         s(instruction('Remove the lid and rest the sausages 5 minutes before serving', { equipment: [pan.name], ingredients: [SAUSAGES] }));
         s(Timer.set(5, 'm', 'Rest before serving', { equipment: [pan.name], ingredients: [SAUSAGES] }));
 
@@ -5675,19 +9654,17 @@ registerGroup('Dinner', [
         const s = (...newSteps) => steps.push(...newSteps);
 
         s(pan.add([i.avocadoOil(1, u.spray), i.abbotPeaItalianSausage(1, u.bag)]));
-        s(pan.cook('Cook sausage', time.minutes(5), 5));
+        s(pan.cook('Cook sausage', time.minutes(5), 5, 700));
         s(pot.add([i.water(30, u.ounce)]));
         s(pot.cook('Bring water to boil', time.minutes(6), 9));
         s(pot.add([
             i.avocadoOil(1, u.spray),
             [i.lentilSpaghetti(8, u.ounce), 'break into 3 even sections first'],
         ]));
-        s(pan.cook('Continue cooking sausage', time.minutes(10), 7));
-        s(pot.cook('Cook spaghetti (first half)', time.minutes(7), 7));
-        s(pot.stir());
-        s(pot.cook('Cook spaghetti (second half)', time.minutes(7), 7));
+        s(pan.cook('Continue cooking sausage', time.minutes(10), 7, 700));
+        s(...pot.cookWithPeriodicStirs('Cook spaghetti', time.minutes(14), 2, 7));
         s(pan.add([i.spaghettiSauce(1, u.bag)]));
-        s(pan.cook('Simmer sauce with sausage', time.minutes(5) * 60, 7));
+        s(pan.cook('Simmer sauce with sausage', time.minutes(5), 7, 700));
 
         return steps;
     })()),
@@ -5745,7 +9722,7 @@ registerGroup('Dinner', [
             i.tamari(2, u.tbsp),
             i.riceVinegar(2, u.tbsp),
             i.sesameSeed(2, u.tbsp),
-            i.limeJuice(1, u.tbsp),
+            i.lime(0.35, u.unit),  // USDA FDC 168156: 1 lime yields 44 g juice, 1 fl oz = 30.8 g, so 1 tbsp juice = 15.4 g = 0.35 lime
             i.oliveOil(1, u.tsp),
             i.manukaHoney(1, u.tsp),
         ]));
@@ -5764,9 +9741,6 @@ registerGroup('Dinner', [
         const CARROTS      = i.carrot(1, u.cup);
         CARROTS.defaultBrand = 'CAL ORGANIC';  // this recipe shreds whole carrots itself, not pre-shredded
         const CABBAGE      = i.cabbage(2, u.cup);
-        // Real-world prep buys 3 packages of each (1.5 cups/package) and splits them across 4
-        // single-recipe batches, so this recipe's true share is 3/4 package = 1.125 cups - used
-        // here for accurate nutrition/shopping totals even though the step below still says the
         // whole-can "1.5 cups" that's actually measured out per batch.
         const CHICKPEAS    = i.chickpeas(1.125, u.cup);
         const CANNELLINI   = i.cannelliniBean(1.125, u.cup);
@@ -5778,11 +9752,11 @@ registerGroup('Dinner', [
         const microwave = e.microwave();
 
         s(Timer.set(80, 's', 'If eating right away and edamame is frozen: microwave edamame', { equipment: [microwave.name], ingredients: [EDAMAME] }));
-        s(prep('Peel and shred carrots', { ingredients: [CARROTS] }));
+        s(prep('Peel and shred whole carrots', { ingredients: [CARROTS] }));
         s(prep('Shred cabbage (can be done the day before)', { ingredients: [CABBAGE] }));
 
         const addProduce = saladBowl.add([
-            [CARROTS,                 'shredded'],
+            [CARROTS,                 'whole, shredded'],
             [CABBAGE,                 'shredded'],
             [i.greenOnion(2, u.unit), 'chopped'],
             EDAMAME,
@@ -5852,16 +9826,16 @@ registerGroup('Dinner', [
         ]));
         s(seasoningBowl.mix());
         s(instruction(`Season ${formatIngredient(THIGHS)} on both sides with seasoning mixture`, { ingredients: [THIGHS] }));
-        s(pan.preheat(325));
+        s(pan.preheat(325, 700));
         const OIL = i.avocadoOil(1, u.spray);
         s(...pan.spray(OIL, { heatUp: true }));
         s(pan.add([[THIGHS, 'smooth side down']]));
         s(instruction('Place lid fully on pan', { equipment: [pan.name] }));
-        s(pan.cook('Cook first side, covered - do not move', time.minutes(6), 325));
+        s(pan.cook('Cook first side, covered - do not move', time.minutes(6), 325, 700));
         s(pan.flip());
-        s(pan.cook('Cook second side, covered', time.minutes(6), 325));
+        s(pan.cook('Cook second side, covered', time.minutes(6), 325, 700));
         s(instruction('Remove lid', { equipment: [pan.name] }));
-        s(Timer.gate('Is the thickest thigh at least 175°F?', 2, 'm', { ingredients: [THIGHS], equipment: [pan.name] }));
+        s(Timer.gate('Is the thickest thigh at least {temp}?', 2, 'm', { doneness: 'chickenThighs', ingredients: [THIGHS], equipment: [pan.name] }));
         s(Timer.set(5, 'm', `Rest ${THIGHS.name} before eating`, { ingredients: [THIGHS], equipment: [pan.name] }));
 
         return steps;
@@ -5936,13 +9910,13 @@ registerGroup('Dinner', [
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
 
-        s(pan.preheat(320));
+        s(pan.preheat(320, 700));
         s(...pan.spray(OIL, { heatUp: true }));
         s(pan.add([[BURGER, 'both frozen, straight from the freezer']]));
-        const firstCook  = pan.cook('Cook first side - both burgers at once', time.minutes(5), 320);
+        const firstCook  = pan.cook('Cook first side - both burgers at once', time.minutes(5), 320, 700);
         s(firstCook);
         s(pan.flip());
-        const secondCook = pan.cook('Cook second side - both burgers at once', time.minutes(5), 320);
+        const secondCook = pan.cook('Cook second side - both burgers at once', time.minutes(5), 320, 700);
         s(secondCook);
         // Unlock the onion slicing the moment the second side's cook timer starts, but
         // don't wait for it to finish - the cutter can prep while the burgers cook.
@@ -5955,7 +9929,7 @@ registerGroup('Dinner', [
         s(instruction(`Place ${formatIngredient(BUN)} cut-side down on the pan`, {
             equipment: [pan.name], ingredients: [BUN],
         }));
-        s(pan.cook('Toast buns cut-side down until golden and crisp', time.minutes(1), 320));
+        s(pan.cook('Toast buns cut-side down until golden and crisp', time.minutes(1), 320, 700));
 
         s(instruction(`Assemble burger on ${formatIngredient(BUN)} with ${formatIngredient(MUSTARD)}, ${formatIngredient(ONION)}, ${formatIngredient(PICKLE)}, and ${formatIngredient(BURGER)}`, {
             ingredients: [BUN, MUSTARD, ONION, PICKLE, BURGER],
@@ -5992,7 +9966,8 @@ registerGroup('Dinner', [
         s(pasteBowl.add([
             [i.water(4.5, u.tsp), ''],
             [i.psyllium(1.5, u.tsp), ''],
-        ], 'stir into a smooth paste'));
+        ]));
+        s(pasteBowl.stirWithSpatula({ text: 'Stir the small bowl with a rubber spatula into a smooth paste', ingredients: pasteBowl.getContents() }));
         s(bowl.add([
             [QUINOA,       'cooked and cooled'],
             [BEANS,        'mashed'],
@@ -6000,7 +9975,8 @@ registerGroup('Dinner', [
             [i.seaSalt(0.5, u.tsp), ''],
             [i.cumin(1, u.tsp), ''],
             [i.coriander(0.5, u.tsp), ''],
-        ], 'stir into a textured dough').waitFor(quinoaCooled));
+        ]).waitFor(quinoaCooled));
+        s(bowl.stirWithSpatula({ text: 'Stir the mixing bowl with a rubber spatula into a textured dough', ingredients: bowl.getContents() }).waitFor(quinoaCooled));
             s(instruction(`Fold the ${formatIngredient(i.psyllium(1.5, u.tsp))} paste into the dough until evenly combined`, {
             equipment: [bowl.name, pasteBowl.name],
             ingredients: [i.psyllium(1.5, u.tsp)],
@@ -6015,10 +9991,12 @@ registerGroup('Dinner', [
             ingredients: [i.oliveOil(1, u.spray)],
         }));
 
+        s(oven.preheat(375));
         s(oven.cook('Bake until golden and set', time.minutes(15), 375));
         s(instruction('Flip the patties', { equipment: [oven.name] }));
         s(oven.cook('Bake until edges are golden', time.minutes(10), 375));
         s(Timer.gate('Are the edges golden?', 2, 'm', { equipment: [oven.name] }));
+        s(useByLabel(4, { freezerMonths: 1 }));
 
         return steps;
     })()), { planMinutes: 20, portable: false, prepMinutes: 25, perishableDays: 4 }),
@@ -6039,7 +10017,7 @@ registerGroup('Dinner', [
                 ingredients: [BOWL],
             }));
             s(Timer.set(3, 'm', 'Microwave on high', { equipment: [microwave.name], ingredients: [BOWL] }));
-            s(instruction(`Stir ${formatIngredient(BOWL)} so it heats evenly`, { equipment: [microwave.name, 'bowl'], ingredients: [BOWL] }));
+            s(e.bowl().stirWithSpatula({ equipment: [microwave.name], ingredients: [BOWL] }));
             s(Timer.set(30, 's', 'Microwave until steaming hot all the way through', { equipment: [microwave.name], ingredients: [BOWL] }));
             s(Timer.set(120, 's', 'Let rest, then enjoy straight from the bowl', { equipment: ['bowl'], ingredients: [BOWL] }));
 
@@ -6055,14 +10033,14 @@ registerGroup('Dinner', [
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
 
-        s(info('For a 2 lb pork shoulder. Set the NuWave to 375°F, brown the pork uncovered, then cook it covered at 225°F for 2–3 hours until it hits 195–205°F inside.'));
+        s(info(`For a 2 lb pork shoulder. Set the NuWave to 375°F, brown the pork uncovered, then cook it covered at 225°F for 2–3 hours until it hits ${donenessTemps.porkShoulder} inside.`));
 
-        s(pan.setTemp(375));
+        s(pan.setTemp(375, 700));
         s(pan.addOil(i.avocadoOil(1, u.spray), 'a little oil for browning'));
         s(pan.add([[PORK, 'brown uncovered, 3–5 minutes per side']]));
-        s(pan.cook('Brown first side, uncovered', time.minutes(5), 375));
+        s(pan.cook('Brown first side, uncovered', time.minutes(5), 375, 700));
         s(pan.flip());
-        s(pan.cook('Brown second side, uncovered', time.minutes(5), 375));
+        s(pan.cook('Brown second side, uncovered', time.minutes(5), 375, 700));
 
         s(pan.add([
             [i.water(1.5, u.cup), 'or broth, a third to halfway up the meat'],
@@ -6073,17 +10051,17 @@ registerGroup('Dinner', [
         ], 'season the liquid - no extra salt, the pork is already salted'));
 
         s(instruction('Bring to a gentle simmer, put the lid on', { equipment: [pan.name] }));
-        s(pan.setTemp(225));
+        s(pan.setTemp(225, 700));
         s(instruction('If you need to keep a few slow bubbles going, go up toward 275°F', { equipment: [pan.name] }));
-        s(pan.cook('Cook covered', time.minutes(90), 225));
+        s(pan.cook('Cook covered', time.minutes(90), 225, 700));
         s(Timer.gate('Has it cooked at least 1.5 hours?', 30, 'm', { equipment: [pan.name], ingredients: [PORK] }));
-        s(instruction(`Turn ${formatIngredient(PORK)} and add water if it gets low`, { equipment: [pan.name], ingredients: [PORK, i.water(1, u.cup)] }));
-        s(pan.cook('Cook covered, second half', time.minutes(60), 225));
+        s(instruction(`Turn ${formatIngredient(PORK)} and add ${formatIngredient(i.water(1, u.cup))} if it gets low`, { equipment: [pan.name], ingredients: [PORK, i.water(1, u.cup)] }));
+        s(pan.cook('Cook covered, second half', time.minutes(60), 225, 700));
         s(Timer.gate('Can a fork twist easily in the meat?', 15, 'm', { equipment: [pan.name], ingredients: [PORK] }));
-        s(instruction(`Check the center temperature - it should read 195–205°F. Add water if it gets low`, {
+        s(instruction(`Check the center temperature - it should read ${donenessTemps.porkShoulder}. Add 1 cup of water if it gets low`, {
             equipment: [pan.name], ingredients: [PORK, i.water(1, u.cup)],
         }));
-        s(Timer.gate('Is the pork at 195–205°F in the center?', 15, 'm', { equipment: [pan.name], ingredients: [PORK] }));
+        s(Timer.gate('Is the pork at {temp} in the center?', 15, 'm', { doneness: 'porkShoulder', equipment: [pan.name], ingredients: [PORK] }));
         s(Timer.set(10, 'm', 'Rest before serving', { equipment: [pan.name], ingredients: [PORK] }));
 
         return steps;
@@ -6121,124 +10099,308 @@ registerGroup('Dinner', [
             s(Timer.set(15, 'm', 'Simmer at 215°F until the berries pop - start checking at 10 minutes', { equipment: [pot.name], ingredients: [CRANBERRIES, SUGAR, ORANGE_JUICE, WATER, ZEST, SALT] }));
             s(Timer.gate('Have the berries popped?', 3, 'm', { equipment: [pot.name], ingredients: [CRANBERRIES, SUGAR, ORANGE_JUICE, WATER, ZEST, SALT] }));
             s(Timer.set(30, 'm', 'Let cool until lukewarm or room temperature (about 30 minutes)', { equipment: [pot.name], ingredients: [CRANBERRIES, SUGAR, ORANGE_JUICE, WATER, ZEST, SALT] }));
+            s(instruction('Portion into containers'));
+            s(useByLabel(10));
 
             return steps;
         })(),
     ), { planMinutes: 15, portable: false, prepMinutes: 30, perishableDays: 10 }),
+
+    createRecipe('spaghetti-nuwave-pan', 'Spaghetti on a NuWave Pan', (() => {
+        const pan      = e.pan();
+        const colander = e.colander();
+        /** @type {Step[]} */
+        const steps = [];
+        /** @param {...Step} newSteps */
+        const s = (...newSteps) => steps.push(...newSteps);
+
+        const WATER     = i.water(40, u.ounce);
+        const SALT      = i.seaSalt(0.5, u.tsp);
+        const SPAGHETTI = i.spaghetti(8, u.ounce);
+        const OIL       = i.oliveOil(1, u.tbsp);
+        const GARLIC    = i.garlicClove(2, u.unit);
+        const SAUCE     = i.spaghettiSauce(1.5, u.cup);
+        const PEPPER    = i.blackPepper(0.25, u.tsp);
+        const CHEESE    = i.romanoParmigiano(0, u.none);
+        const BASIL     = i.freshBasil(2, u.tbsp);
+
+        s(info('Serves 2. Boil the spaghetti in 40 oz of water on the NuWave pan, drain it, then toss it with a quick garlic marinara made in the same pan.'));
+        s(info('Wattage: 1500W at 575°F for the 10-minute boil-up and the 13-minute pasta cook; the sauce finishes at 300°F and 700W, the default Nicholas uses on the NuWave.'));
+
+        // Start: water, lid on, 575°F - before any pasta steps.
+        s(pan.add([WATER], 'fill the NuWave pan with 40 oz water'));
+        s(instruction('Place lid fully on pan', { equipment: [pan.name] }));
+        s(pan.setTemp(575, 1500));
+        s(instruction('Bring the water to a boil at 575°F with the lid on', { equipment: [pan.name], ingredients: [WATER] }));
+        s(Timer.set(10, 'm', 'Bring the water to a boil with the lid on', { equipment: [pan.name], ingredients: [WATER] }));
+
+        s(instruction('Remove the lid', { equipment: [pan.name] }));
+        s(pan.add([SALT, [SPAGHETTI, 'break in half if needed so it lies flat in the pan']], 'gently separate with tongs'));
+        s(...pan.cookWithPeriodicStirs('Cook the spaghetti, stirring with tongs every minute or so so it does not stick', time.minutes(13), 4, 575, 1500, e.tongs()));
+        s(Timer.gate('Is the spaghetti al dente?', 1, 'm', { equipment: [pan.name], ingredients: [SPAGHETTI] }));
+        s(instruction(`Drain ${formatIngredient(SPAGHETTI)} in the colander, reserving about 1/4 cup of the pasta water, and set the spaghetti aside`, {
+            equipment: [pan.name, colander.name],
+            ingredients: [SPAGHETTI, WATER],
+        }));
+
+        s(pan.addOil(OIL, 'pour out any water left in the pan first'));
+        s(pan.setTemp(300, 700));
+        s(pan.cook('Warm the olive oil', time.seconds(30), 300, 700));
+        s(pan.add([[GARLIC, 'minced']]));
+        s(pan.cook('Sauté the garlic until fragrant, about 30-60 seconds - do not let it brown', time.seconds(45), 300, 700));
+        s(pan.add([SAUCE, PEPPER, [CHEESE, 'cheese, amount unspecified / to taste'], [i.oliveOil(1, u.tsp), 'a few splashes, right after the sauce and cheese']]));
+        s(pan.cook('Simmer the sauce', time.minutes(3), 300, 700));
+        s(pan.add([[SPAGHETTI, 'drained']]));
+        s(instruction(`Toss ${formatIngredient(SPAGHETTI)} in the sauce until coated, adding a splash of the reserved pasta water if it looks dry`, {
+            equipment: [pan.name],
+            ingredients: [SPAGHETTI, SAUCE, WATER],
+        }));
+        s(instruction('Turn off the NuWave', { equipment: [pan.name] }));
+        s(pan.add([[BASIL, 'torn, optional']]));
+        s(instruction(`Toss with ${formatIngredient(BASIL)}, then serve`, {
+            equipment: [pan.name],
+            ingredients: [BASIL],
+        }));
+
+        return steps;
+    })(), undefined, 30),
 ]);
+
+/** @param {string} flavor */
+function longevityDrink(flavor) {
+    const mix = i.longevityMix(1, u.unit);
+    mix.defaultVariant = flavor;
+    const creatine = i.creatine(1, u.unit);
+    return [
+        instruction(`Add 1 scoop Blueprint Longevity Mix (${flavor}) to 9 fl oz of water`, { equipment: ['glass'], ingredients: [mix, i.water(9, u.fluidOunce), i.orange(1, u.unit)] }),
+        instruction('Add 1 scoop Blueprint Collagen Peptides', { ingredients: [i.collagenPowder(1, u.unit)] }),
+        instruction('Add 1 scoop (5g) Blueprint Creatine Monohydrate', { equipment: ['glass'], ingredients: [creatine] }),
+        instruction('Mix the glass with the handheld electric mixer until the creatine dissolves', {
+            equipment: ['glass', 'handheld electric mixer'],
+        }),
+        randomStep(instruction('Charge the handheld electric mixer', { equipment: ['handheld electric mixer'] }), 10),
+    ];
+}
+
+/** @param {boolean} [withShrooms] */
+function nuttyPudding(withShrooms) {
+    const steps = [
+        instruction('Have 1 scoop Blueprint longevity protein on hand', { ingredients: [i.longevityProtein(1, u.unit)] }),
+        instruction('Have 1 scoop Blueprint blueberry nut mix on hand', { ingredients: [i.blueberryNutMix(1, u.unit)] }),
+        instruction('Take 2 shots of Blueprint olive oil', { ingredients: [i.oliveOil(2, u.shot)] }),
+    ];
+    if (withShrooms) steps.push(instruction('Have 1 scoop Blueprint Super Shrooms on hand', { ingredients: [i.superShrooms(1, u.unit)] }));
+    return steps;
+}
 
 registerGroup('Blueprint', [
-    withPlan(createRecipe(
-        'protein-nutmix-oliveoil',
-        'Blueprint (Nutty Pudding) - Protein, Nut Mix & Olive Oil',
-        [
-            instruction('Have 1 scoop Blueprint longevity protein on hand', {
-                ingredients: [i.longevityProtein(1, u.unit)],
-            }),
-            instruction('Have 1 scoop Blueprint blueberry nut mix on hand', {
-                ingredients: [i.blueberryNutMix(1, u.unit)],
-            }),
-            instruction('Take 2 shots of Blueprint olive oil', {
-                ingredients: [i.oliveOil(2, u.shot)],
-            }),
-        ],
-    ), { planMinutes: 5, portable: false }),
-    withPlan(createRecipe(
-        'blueprint-longevity-drink',
-        'Blueprint Longevity Drink (Longevity Mix, Collagen, Creatine)',
-        [
-            instruction('Add 1 scoop Blueprint Longevity Mix (Blood Orange) to a glass of water', {
-                equipment: ['glass'],
-                ingredients: [i.longevityMix(1, u.unit), i.water(8, u.fluidOunce), i.orange(1, u.unit)],
-            }),
-            instruction('Add 1 scoop Blueprint Collagen Peptides', {
-                ingredients: [i.collagenPowder(1, u.unit)],
-            }),
-            instruction('Add 1 scoop (5g) Blueprint Creatine Monohydrate and stir until dissolved', {
-                ingredients: [i.creatine(1, u.unit)],
-            }),
-        ],
-    ), { planMinutes: 3, portable: false }),
+    withPlan(createRecipe('protein-nutmix-oliveoil', 'Blueprint (Nutty Pudding) - Protein, Nut Mix & Olive Oil', nuttyPudding()), { planMinutes: 5 }),
+    withPlan(createRecipe('protein-nutmix-oliveoil-super-shrooms', 'Blueprint (Nutty Pudding) - Protein, Nut Mix, Olive Oil & Super Shrooms', nuttyPudding(true)), { planMinutes: 5 }),
+    withPlan(createRecipe('blueprint-longevity-drink', 'Blueprint Longevity Drink (Blood Orange Longevity Mix)', longevityDrink('Blood Orange')), { planMinutes: 3 }),
+    withPlan(createRecipe('blueprint-longevity-drink-raspberry', 'Blueprint Longevity Drink (Raspberry Longevity Mix)', longevityDrink('Raspberry')), { planMinutes: 3 }),
+    withPlan(createRecipe('super-veggie', 'Super Veggie', (() => {
+        /** @type {Step[]} */
+        const steps = [];
+        /** @param {...Step} newSteps */
+        const s = (...newSteps) => steps.push(...newSteps);
+        const LENTILS = i.blackLentils(45, u.gram);
+        const BROCCOLI = i.broccoli(250, u.gram);
+        const CAULIFLOWER = i.cauliflower(150, u.gram);
+        const MUSHROOMS = i.shiitakeMushroom(50, u.gram);
+        const GARLIC = i.garlicClove(1, u.unit);
+        const GINGER = i.gingerRoot(3, u.gram);
+        const LIME = i.lime(1, u.unit);
+        const CUMIN = i.cumin(1, u.tbsp);
+        const VINEGAR = i.appleCiderVinegar(1, u.tbsp);
+        const HEMP = i.hempSeed(1, u.tbsp);
+        const OIL = i.oliveOil(1, u.tbsp);
+        const WATER = i.water(2, u.tbsp);
+        const pan = e.pan();
+        const lentilPot = e.pot('lentil pot');
+        const colander = e.colander();
+        const spatula = e.rubberSpatula();
+        s(info('Bryan Johnson Super Veggie, 1 serving. https://blueprint.bryanjohnson.com/blogs/news/how-to-make-my-anti-aging-lunch-live-to-120. 45 g dry black lentils (~150 g cooked). Shiitake or maitake; nutrition uses shiitake. Thaw the frozen vegetables in the NuWave pan. Do not boil, steam, or brown them.'));
+        s(info('For this pan, Nicholas uses 1500W set to 225°F. There is one NuWave induction cooktop, and it is used for the vegetable pan. Start the black lentils first on the stove and simmer them 18-20 min. About 8 minutes after the lentils start, set the NuWave to 225°F at 1500W and thaw the frozen vegetables so the lentils and vegetables finish together. Do not preheat the pan to 275°F.'));
+        s(prepOnly(`Weigh frozen ${formatIngredient(BROCCOLI)}, ${formatIngredient(CAULIFLOWER)}, and ${formatIngredient(MUSHROOMS)}`, {
+            ingredients: [BROCCOLI, CAULIFLOWER, MUSHROOMS],
+        }));
+        s(prepOnly(`Weigh dry ${formatIngredient(LENTILS)} before cooking`, { ingredients: [LENTILS] }));
+        s(instruction(`Weigh ${formatIngredient(BROCCOLI)}, ${formatIngredient(CAULIFLOWER)}, ${formatIngredient(MUSHROOMS)}, ${formatIngredient(GINGER)}, and ${formatIngredient(GARLIC)}`, { ingredients: [BROCCOLI, CAULIFLOWER, MUSHROOMS, GINGER, GARLIC] }));
+        s(instruction(`Mince ${formatIngredient(GARLIC)} and ${formatIngredient(GINGER)}`, { ingredients: [GARLIC, GINGER] }));
+        s(instruction(`Put ${formatIngredient(LENTILS)} in the lentil pot and cover them with water`, { equipment: [lentilPot.name], ingredients: [LENTILS] }));
+        s(instruction("Place the lid on the lentil pot, slid slightly to one side so there's a small gap for steam to escape.", { equipment: [lentilPot.name] }));
+        s(instruction(`Set the lentil pot on the stove, not the NuWave, and bring ${formatIngredient(LENTILS)} to a simmer. The NuWave stays free for the vegetable pan.`, { equipment: [lentilPot.name], ingredients: [LENTILS] }));
+        const lentilSimmer = Timer.set(20, 'm', 'Simmer the lentils on the stove until al dente, 18-20 min', { equipment: [lentilPot.name], ingredients: [LENTILS] });
+        s(lentilSimmer);
+        const panDelay = Timer.set(8, 'm', 'Wait 8 minutes after the lentils start simmering. Leave the lentil timer running, then set the NuWave pan to 225°F at 1500W.');
+        panDelay.startWhen(lentilSimmer);
+        s(panDelay);
+        const panHeat = pan.setTemp(225, 1500);
+        panHeat.waitFor(panDelay);
+        s(panHeat);
+        s(instruction('Confirm the NuWave is at 1500W and 225°F. Do not preheat it to 275°F. The lentils keep simmering on the stove.', { equipment: [pan.name] }));
+        s(pan.add([
+            [BROCCOLI, 'weighed frozen'],
+            [CAULIFLOWER, 'weighed frozen'],
+            [MUSHROOMS, 'weighed frozen'],
+            [WATER, 'about 2 tbsp'],
+        ], 'spread the frozen vegetables in the pan'));
+        s(instruction('Cover the pan with the lid', { equipment: [pan.name] }));
+        s(...pan.cookWithPeriodicStirs(
+            'Thaw covered until nothing is icy in the middle, 8-12 min, stirring halfway. Check the broccoli stems',
+            time.minutes(12),
+            2,
+            225,
+            1500,
+            spatula,
+        ));
+        s(Timer.gate('Is nothing icy in the middle? Check the broccoli stems.', 2, 'm', { equipment: [pan.name], ingredients: [BROCCOLI, CAULIFLOWER, MUSHROOMS] }));
+        s(instruction('Uncover the pan. Do not drain the vegetables; keep any liquid in the pan.', { equipment: [pan.name] }));
+        s(pan.add([GARLIC, GINGER, CUMIN], 'stir into the thawed vegetables'));
+        s(pan.cook('Keep the same NuWave setting and warm the garlic, ginger, and cumin, 1-2 min', time.minutes(2), 225, 1500));
+        s(instruction('Turn off the NuWave and take the pan off the heat', { equipment: [pan.name] }));
+        const drainLentils = instruction(`Drain ${formatIngredient(LENTILS)} in a colander and rinse under a cold tap`, { equipment: [lentilPot.name, colander.name], ingredients: [LENTILS] });
+        drainLentils.waitFor(lentilSimmer);
+        s(drainLentils);
+        s(instruction(`Add the drained ${formatIngredient(LENTILS)} to the pan`, { equipment: [pan.name, lentilPot.name], ingredients: [LENTILS] }));
+        s(instruction(`Off the heat, finish with ${formatIngredient(LIME)}, ${formatIngredient(VINEGAR)}, ${formatIngredient(HEMP)}, and ${formatIngredient(OIL)}`, {
+            equipment: [pan.name],
+            ingredients: [LIME, VINEGAR, HEMP, OIL],
+        }));
+        return steps;
+    })()), { planMinutes: 40, portable: false }),
 ]);
 
+/**
+ * Exact induction black-lentil steps for one allowed batch scale.
+ * The 1× batch stays at 15 fl oz water and 21 min. The 3× batch uses 18 fl oz water and 21 min.
+ * Dry lentils are 45 g per serving: 45 g at 1× and 135 g at 3×.
+ * @param {1 | 3} scale
+ * @returns {Step[]}
+ */
+function blackLentilsInductionSteps(scale) {
+    /** @type {Step[]} */
+    const steps = [];
+    /** @param {...Step} newSteps */
+    const s = (...newSteps) => steps.push(...newSteps);
+    const batch = scale === 3
+        ? {
+            lentils: 135,
+            water: 18,
+            cookMinutes: 21,
+            heat: 215,
+            yieldNote: '135g dry lentils → about 289g cooked (~96g per portion), scaled from the measured 195g → 418g yield. Keeps in the fridge for 3 days.',
+            portion: 'Portion cooked lentils into thirds (~96g each) into three stainless steel containers',
+        }
+        : {
+            lentils: 45,
+            water: 15,
+            cookMinutes: 21,
+            heat: 215,
+            yieldNote: '45g dry lentils → about 114g cooked, scaled from the measured 65g → 165g yield. Keeps in the fridge for 3 days.',
+            portion: 'Portion the cooked lentils (about 114g) into a stainless steel container',
+        };
+    const LENTILS = i.blackLentils(batch.lentils, u.gram);
+    const WATER = i.water(batch.water, u.fluidOunce);
+    const pot = e.pot();
+    const colander = e.colander();
+    s(info(batch.yieldNote));
+    s(prepOnly(`Weigh dry ${formatIngredient(LENTILS)} before cooking`, { ingredients: [LENTILS] }));
+    s(pot.add([LENTILS, WATER]));
+    s(instruction("Place the lid on the pot, slid slightly to one side so there's a small gap (about a finger's width) at the edge for steam to escape.", { equipment: [pot.name] }));
+    s(instruction(`Set induction stovetop to ${batch.heat}°`, { equipment: [pot.name] }));
+    const cookTimer = Timer.set(batch.cookMinutes, 'm', 'Cook lentils', { equipment: [pot.name], ingredients: [LENTILS, WATER] });
+    s(cookTimer);
+    const strainStep = instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] });
+    Object.assign(WATER, { estimate: true, checkAfter: strainStep });
+    Object.assign(cookTimer, { estimate: true, checkAfter: strainStep });
+    s(strainStep);
+    s(Timer.set(15, 'm', 'Let lentils cool before portioning', { ingredients: [LENTILS] }));
+    const portionStep = instruction(batch.portion, { ingredients: [LENTILS] });
+    s(portionStep);
+    const portionCoolStep = Timer.set(10, 'm', 'Let portioned lentils cool before refrigerating', { ingredients: [LENTILS] }).waitFor(portionStep);
+    s(portionCoolStep);
+    s(useByLabel(3).waitFor(portionStep, portionCoolStep));
+    s(instruction('Rinse pot and wipe dry with a paper towel (Otherwise Pot Stains)', { equipment: [pot.name] }));
+    return steps;
+}
+
+const blackLentilsInduction = withPlan(
+    createRecipe('ing-black-lentils-induction', 'Black Lentils (Induction Stovetop)', blackLentilsInductionSteps(1)),
+    {
+        planMinutes: 3,
+        portable: true,
+        prepMinutes: 24,
+        perishableDays: 3,
+        sortOrder: 0,
+        scalable: true,
+        allowedScales: [1, 3],
+        defaultScale: 3,
+        stepsByScale: {
+            1: createRecipe('ing-black-lentils-induction', 'Black Lentils (Induction Stovetop)', blackLentilsInductionSteps(1)).steps,
+            3: createRecipe('ing-black-lentils-induction', 'Black Lentils (Induction Stovetop)', blackLentilsInductionSteps(3)).steps,
+        },
+    },
+);
+
 registerGroup('Lentils', [
-    withPlan(createRecipe('ing-black-lentils-induction-195g', 'Black Lentils (195g ×3) (Induction Stovetop)', (() => {
+    blackLentilsInduction,
+    withPlan(createRecipe('ing-black-lentils-induction-130g', 'Black Lentils (90g ×2) (Induction Stovetop)', (() => {
         /** @type {Step[]} */
         const steps = [];
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
-        const LENTILS = i.blackLentils(195, u.gram);
+        const LENTILS = i.blackLentils(90, u.gram);
         const WATER = i.water(24, u.fluidOunce);
         const pot = e.pot();
         const colander = e.colander();
-        s(info('195g dry lentils → ~418g cooked (~139g per portion, measured). Keeps in the fridge for 3 days.'));
+        s(info('90g dry lentils → about 228g cooked. Keeps in the fridge for 3 days.'));
+        s(info('Tip: you can cook 3 days worth in one batch instead.', { linkRecipeId: 'ing-black-lentils-induction' }));
+        s(prepOnly(`Weigh dry ${formatIngredient(LENTILS)} before cooking`, { ingredients: [LENTILS] }));
         s(pot.add([LENTILS, WATER]));
-        s(instruction('Place lid fully on pot', { equipment: [pot.name] }));
+        s(instruction("Place the lid on the pot, slid slightly to one side so there's a small gap (about a finger's width) at the edge for steam to escape.", { equipment: [pot.name] }));
         s(instruction('Set induction stovetop to 215°', { equipment: [pot.name] }));
-        s(Timer.set(24, 'm', 'Cook lentils', { equipment: [pot.name], ingredients: [LENTILS, WATER] }));
-        s(instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] }));
-        s(Timer.set(10, 'm', 'Let lentils cool', { ingredients: [LENTILS] }));
-        s(Timer.set(10, 'm', 'Portion cooked lentils into thirds (~139g each) into three stainless steel containers', { equipment: [pot.name], ingredients: [LENTILS] }));
-        s(instruction('Rinse pot and wipe dry with a paper towel (Otherwise Pot Stains)', { equipment: [pot.name] }));
-        return steps;
-    })()), { planMinutes: 3, portable: true, prepMinutes: 24, perishableDays: 3, sortOrder: 0 }),
-    withPlan(createRecipe('ing-black-lentils-induction-130g', 'Black Lentils (130g ×2) (Induction Stovetop)', (() => {
-        /** @type {Step[]} */
-        const steps = [];
-        /** @param {...Step} newSteps */
-        const s = (...newSteps) => steps.push(...newSteps);
-        const LENTILS = i.blackLentils(130, u.gram);
-        const WATER = i.water(24, u.fluidOunce);
-        const pot = e.pot();
-        const colander = e.colander();
-        s(info('130g dry lentils → ~330g cooked. Keeps in the fridge for 3 days.'));
-        s(info('Tip: you can cook 3 days worth in one batch instead.', { linkRecipeId: 'ing-black-lentils-induction-195g' }));
-        s(pot.add([LENTILS, WATER]));
-        s(instruction('Place lid fully on pot', { equipment: [pot.name] }));
-        s(instruction('Set induction stovetop to 215°', { equipment: [pot.name] }));
-        s(Timer.set(24, 'm', 'Cook lentils', { equipment: [pot.name], ingredients: [LENTILS, WATER] }));
-        s(instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] }));
-        s(Timer.set(10, 'm', 'Let lentils cool', { ingredients: [LENTILS] }));
-        s(instruction('Portion cooked lentils in half (~165g each) into two stainless steel containers', { ingredients: [LENTILS] }));
+        const cookTimer = Timer.set(24, 'm', 'Cook lentils', { equipment: [pot.name], ingredients: [LENTILS, WATER] });
+        s(cookTimer);
+        const strainStep = instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] });
+        Object.assign(WATER, { estimate: true, checkAfter: strainStep });
+        Object.assign(cookTimer, { estimate: true, checkAfter: strainStep });
+        s(strainStep);
+        s(Timer.set(15, 'm', 'Let lentils cool before portioning', { ingredients: [LENTILS] }));
+        const portionStep = instruction('Portion cooked lentils in half (~114g each) into two stainless steel containers', { ingredients: [LENTILS] });
+        s(portionStep);
+        const portionCoolStep = Timer.set(10, 'm', 'Let portioned lentils cool before refrigerating', { ingredients: [LENTILS] }).waitFor(portionStep);
+        s(portionCoolStep);
+        s(useByLabel(3).waitFor(portionStep, portionCoolStep));
         s(instruction('Rinse pot and wipe dry with a paper towel (Otherwise Pot Stains)', { equipment: [pot.name] }));
         return steps;
     })()), { planMinutes: 3, portable: true, prepMinutes: 24, perishableDays: 3, sortOrder: 1, hidden: true }),
-    withPlan(createRecipe('ing-black-lentils-induction', 'Black Lentils (65g ×1) (Induction Stovetop)', (() => {
+    withPlan(createRecipe('ing-black-lentils-gas', 'Black Lentils (45g ×1) (Gas Stovetop)', (() => {
         /** @type {Step[]} */
         const steps = [];
         /** @param {...Step} newSteps */
         const s = (...newSteps) => steps.push(...newSteps);
-        const LENTILS = i.blackLentils(65, u.gram);
+        const LENTILS = i.blackLentils(45, u.gram);
         const WATER = i.water(15, u.fluidOunce);
         const pot = e.pot();
         const colander = e.colander();
-        s(info('65g dry lentils → 165g cooked. Keeps in the fridge for 3 days.'));
-        s(info('Tip: you can cook 3 days worth in one batch instead.', { linkRecipeId: 'ing-black-lentils-induction-195g' }));
-        s(pot.add([LENTILS, WATER]));
-        s(instruction('Place lid fully on pot', { equipment: [pot.name] }));
-        s(instruction('Set induction stovetop to 215°', { equipment: [pot.name] }));
-        s(Timer.set(21, 'm', 'Cook lentils', { equipment: [pot.name], ingredients: [LENTILS, WATER] }));
-        s(instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] }));
-        s(instruction('Portion 65g cooked lentils into stainless steel container', { ingredients: [LENTILS] }));
-        s(instruction('Rinse pot and wipe dry with a paper towel (Otherwise Pot Stains)', { equipment: [pot.name] }));
-        return steps;
-    })()), { planMinutes: 3, portable: true, prepMinutes: 21, perishableDays: 3, sortOrder: 2 }),
-    withPlan(createRecipe('ing-black-lentils-gas', 'Black Lentils (65g ×1) (Gas Stovetop)', (() => {
-        /** @type {Step[]} */
-        const steps = [];
-        /** @param {...Step} newSteps */
-        const s = (...newSteps) => steps.push(...newSteps);
-        const LENTILS = i.blackLentils(65, u.gram);
-        const WATER = i.water(15, u.fluidOunce);
-        const pot = e.pot();
-        const colander = e.colander();
-        s(info('65g dry lentils → 165g cooked. Keeps in the fridge for 3 days.'));
-        s(info('Tip: you can cook 3 days worth in one batch instead.', { linkRecipeId: 'ing-black-lentils-induction-195g' }));
+        s(info('45g dry lentils → about 114g cooked. Keeps in the fridge for 3 days.'));
+        s(info('Tip: you can cook 3 days worth in one batch instead.', { linkRecipeId: 'ing-black-lentils-induction' }));
+        s(prepOnly(`Weigh dry ${formatIngredient(LENTILS)} before cooking`, { ingredients: [LENTILS] }));
         s(pot.add([LENTILS]));
         s(instruction(`Add ${formatIngredient(WATER)} to pot`, { equipment: [pot.name], ingredients: [WATER] }));
-        s(Timer.set(21, 'm', 'Cook lentils', { equipment: [pot.name], ingredients: [LENTILS, WATER] }));
-        s(instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] }));
-        s(instruction('Portion 65g cooked lentils into stainless steel container', { ingredients: [LENTILS] }));
+        const cookTimer = Timer.set(21, 'm', 'Cook lentils', { equipment: [pot.name], ingredients: [LENTILS, WATER] });
+        s(cookTimer);
+        const strainStep = instruction(`Strain ${formatIngredient(LENTILS)} through a colander`, { equipment: [pot.name, colander.name], ingredients: [LENTILS] });
+        Object.assign(WATER, { estimate: true, checkAfter: strainStep });
+        Object.assign(cookTimer, { estimate: true, checkAfter: strainStep });
+        s(strainStep);
+        s(Timer.set(15, 'm', 'Let lentils cool before portioning', { ingredients: [LENTILS] }));
+        const portionStep = instruction('Portion the cooked lentils (about 114g) into a stainless steel container', { ingredients: [LENTILS] });
+        s(portionStep);
+        const portionCoolStep = Timer.set(10, 'm', 'Let portioned lentils cool before refrigerating', { ingredients: [LENTILS] }).waitFor(portionStep);
+        s(portionCoolStep);
+        s(useByLabel(3).waitFor(portionStep, portionCoolStep));
         s(instruction('Rinse pot and wipe dry with a paper towel (Otherwise Pot Stains)', { equipment: [pot.name] }));
         return steps;
     })()), { planMinutes: 3, portable: true, prepMinutes: 21, perishableDays: 3, sortOrder: 3, hidden: true }),
@@ -6255,6 +10417,16 @@ registerGroup('Ingredients', [
             ingredients: [i.psyllium(1, u.tbsp)],
         }),
     ]), { planMinutes: 3, portable: false }),
+    withPlan(createRecipe('blueprint-pills', 'Blueprint Pills', (() => {
+        const capsules = i.essentialCapsules(2, u.unit);
+        const antioxidants = i.advancedAntioxidants(1, u.unit);
+        const omega3 = i.omega3(2, u.unit);
+        const ashwagandha = i.ashwagandhaRhodiola(1, u.unit);
+        const microbiome = i.essentialMicrobiome(1, u.unit);
+        return [instruction(`Have ${formatIngredient(capsules)}, ${formatIngredient(antioxidants)}, ${formatIngredient(omega3)} (400 mg EPA + 400 mg DHA), ${formatIngredient(ashwagandha)}, and ${formatIngredient(microbiome)} on hand`, {
+            ingredients: [capsules, antioxidants, omega3, ashwagandha, microbiome],
+        })];
+    })()), { planMinutes: 1, portable: true }),
 ]);
 
 registerRecipe(createRecipe(
@@ -6283,12 +10455,9 @@ registerRecipe(createRecipe(
 ));
 
 // TESTING
-// Not a real dish - exercises every step type, equipment method, and
-// nutrition/cost edge case in one flow so app changes can be manually smoke
-// tested end to end. Hidden from the default Select list; reachable via
-// search, "Show hidden recipes", or ?recipe=test-recipe-all-features.
-// Timers/gates are kept short (≤10s) - tap 3× rapidly on any of them to skip
-// instantly anyway.
+// Hidden smoke-test recipe covering step types and nutrition edge cases.
+// Reachable via search, Show hidden, or ?recipe=test-recipe-all-features.
+// Timers/gates are ≤10s; tap 3× to skip.
 
 registerRecipe(withPlan(createRecipe(
     'test-recipe-all-features',
@@ -6305,15 +10474,11 @@ registerRecipe(withPlan(createRecipe(
 
         // requiresDateLabel: true - exercises the auto-inserted put-away/date-label step
         const MACADAMIA_MILK = i.macadamiaNutMilk(1, u.cup);
-        // ok nutrition + ok cost, via a chained density conversion (cup → pound → ounce)
         const CARROT_OK      = i.carrot(1, u.cup);
-        // uncomputable nutrition: its recipe unit has no conversion to the label's keyed unit
         const CARROT_NO_UNIT = i.carrot(1, u.unit);
-        // uncomputable nutrition + cost: recipe unit ("bag") has no conversion path to the label's keyed unit
         const CHICKPEAS_BAG  = i.chickpeas(1, u.bag);
         // missing nutrition + missing cost: no nutrition block, no products at all
         const OIL_SPRAY       = i.avocadoOil(1, u.spray);
-        // missing nutrition, but ok cost - exercises the split ok/missing state on one ingredient
         const PEPPER_OZ        = i.blackPepper(1, u.ounce);
         const MUSHROOM         = i.kingOysterMushroom(1, u.unit);
 
@@ -6336,13 +10501,11 @@ registerRecipe(withPlan(createRecipe(
         }));
 
         s(oven.preheat(400));    // fixed 15 min duration - tap 3× to skip
-        s(nuwave.preheat(325));  // Pan preheat - 2 min - tap 3× to skip
+        s(nuwave.preheat(325, 700));  // Pan preheat - 2 min - tap 3× to skip
 
         s(pan.add([i.oliveOil(1, u.tbsp)]));
         s(cuttingBoard.slice(MUSHROOM));
         s(pan.add([MUSHROOM]));
-        // pot gets contents *before* being nested/broiled so the steps below actually exercise
-        // place()/broil()'s auto-inheritance of a nested vessel's contents, not an empty snapshot.
         s(pot.add([i.seaSalt(0.25, u.tsp), i.water(8, u.fluidOunce)]));
         s(oven.place(pan, 'Bake test pan', time.seconds(8), 375));
         s(oven.place(pot));  // label/duration-less overload - plain instruction step
@@ -6400,7 +10563,196 @@ registerBundle({
     recipeIds: Array(5).fill(DAILY_BLUEPRINT_RECIPE_IDS).flat(),
 });
 
+/** @param {Record<string, unknown> | undefined} src */
+function trackerNutrients(src) {
+    if (!src || !Number.isFinite(Number(src.calories))) return null;
+    const n = (/** @type {unknown} */ value, /** @type {string} */ unit) => ({ value: Number.isFinite(Number(value)) ? Number(value) : 0, unit });
+    const fat = 'fat' in src ? src.fat : src.total_fat;
+    const sat = 'saturatedFat' in src ? src.saturatedFat : src.saturated_fat;
+    /** @type {Record<string, { value: number, unit: string }>} */
+    const nutrition = {
+        calories: n(src.calories, 'cal'), protein: n(src.protein, 'g'), carbs: n(src.carbs, 'g'),
+        total_fat: n(fat, 'g'), saturated_fat: n(sat, 'g'), fiber: n(src.fiber, 'g'),
+        sugar: n(src.sugar, 'g'), sodium: n(src.sodium, 'mg'),
+    };
+    for (const [, key, unit] of MICRO_ROWS) {
+        const value = Number(/** @type {Record<string, unknown>} */ (src)[key]);
+        if (value) nutrition[key] = n(value, unit);
+    }
+    return nutrition;
+}
+
+/** @param {NutritionLabel | undefined} label */
+function trackerFactsFromLabel(label) {
+    const unit = label && Object.keys(label)[0];
+    const facts = unit ? label[unit] : undefined;
+    const nutrition = trackerNutrients(facts);
+    return nutrition ? { nutrition, serving: `${facts?.servingSize ?? 1} ${unit}` } : null;
+}
+
+/** @param {number} c @param {number} p @param {number} cb @param {number} f @param {number} sf @param {number} fi @param {number} s @param {number} so */
+const nStaple = (c, p, cb, f, sf, fi, s, so) => ({ calories: c, protein: p, carbs: cb, fat: f, saturatedFat: sf, fiber: fi, sugar: s, sodium: so });
+const TRACKER_STAPLE_PARTS = {
+    Blueprint_Vanilla_Metabolic_Protein: { ...nStaple(290, 30, 25, 9, 4.5, 8, 6, 190), vitaminD: 7.4, calcium: 110, iron: 10.2, potassium: 100, phosphorus: 840, magnesium: 275, manganese: 1.65 },
+    '4_Kalamata_Olives': nStaple(45, 0, 0, 4.5, 0.5, 0, 0, 190),
+    Blueprint_Cocoa: nStaple(15, 1, 3, 0.5, 0, 1, 0, 0),
+    Blueprint_Blueberry_Nut_Mix: { ...nStaple(70, 1, 8, 4.5, 0.5, 2, 5, 0), calcium: 10, iron: 0.6, potassium: 90 },
+    Blueprint_Longevity_Protein: { ...nStaple(200, 26, 12, 6, 1, 3, 0, 190), calcium: 180, iron: 7.3, potassium: 190, thiamin: 0.02, niacin: 0.2, phosphorus: 420, magnesium: 45, zinc: 0.7, copper: 0.02, manganese: 0.25 },
+    Blueprint_Macadamia_Puree: nStaple(190, 2, 3, 20, 3.5, 2, 1, 25),
+    Blueprint_Olive_Oil_Tbsp: nStaple(120, 0, 0, 14, 2, 0, 0, 0),
+    Blueprint_Longevity_Vitamin_Mix: nStaple(110, 20, 3, 0, 0, 0, 0, 0),
+    '1 Cup Milkadamia Unsweetened': nStaple(40, 1, 0, 3.5, 0.5, 0, 0, 105),
+    medium_avocado: nStaple(240, 3, 12, 22, 3, 10, 1, 10),
+    sixteenth_tsp_salt: nStaple(0, 0, 0, 0, 0, 0, 0, 375),
+};
+/** @param {{ key: string, quantity: number }[]} parts */
+function stapleFromParts(parts) {
+    /** @type {Record<string, number>} */
+    const totals = { calories: 0, protein: 0, carbs: 0, fat: 0, saturatedFat: 0, fiber: 0, sugar: 0, sodium: 0 };
+    for (const { key, quantity } of parts) {
+        const part = TRACKER_STAPLE_PARTS[/** @type {keyof typeof TRACKER_STAPLE_PARTS} */ (key)];
+        if (!part) continue;
+        for (const nutrient of Object.keys(part)) totals[nutrient] = (totals[nutrient] || 0) + (part[/** @type {keyof typeof part} */ (nutrient)] || 0) * quantity;
+    }
+    return totals;
+}
+const TRACKER_STAPLES = [
+    { key: 'bp_longevity_vitamin_mix', name: 'Blueprint Longevity Vitamin Mix', serving: '1 serving', aliases: ['vitamin mix', 'longevity vitamin', 'Blueprint_Longevity_Vitamin_Mix'], nutrition: stapleFromParts([{ key: 'Blueprint_Longevity_Vitamin_Mix', quantity: 1 }]) },
+    { key: 'bp_longevity_protein', name: 'Blueprint Longevity Protein (legacy mix)', serving: '1 bowl', aliases: ['blueprint protein'], nutrition: stapleFromParts([{ key: 'Blueprint_Longevity_Protein', quantity: 1 }, { key: 'Blueprint_Blueberry_Nut_Mix', quantity: 1 }, { key: 'Blueprint_Cocoa', quantity: 1 }, { key: 'Blueprint_Olive_Oil_Tbsp', quantity: 2 }, { key: 'Blueprint_Macadamia_Puree', quantity: 1 }]) },
+    { key: 'bp_longevity_protein_without_macadamia', name: 'Blueprint Longevity Protein (No Macadamia)', serving: '1 bowl', aliases: ['protein no macadamia'], nutrition: stapleFromParts([{ key: 'Blueprint_Longevity_Protein', quantity: 1 }, { key: 'Blueprint_Blueberry_Nut_Mix', quantity: 1 }, { key: 'Blueprint_Cocoa', quantity: 1 }, { key: 'Blueprint_Olive_Oil_Tbsp', quantity: 2 }]) },
+    { key: 'avocado_with_olives', name: 'Medium Avocado + 4 Kalamata Olives', serving: '1 plate', aliases: ['avocado olives', 'kalamata'], nutrition: stapleFromParts([{ key: 'medium_avocado', quantity: 1 }, { key: '4_Kalamata_Olives', quantity: 1 }]) },
+    { key: 'blueprint_vanilla_metabolic_protein', name: 'Blueprint Vanilla Metabolic Protein (With Water)', serving: '1 shake', aliases: ['vanilla protein', 'blueprint vanilla protein', 'blueprint_bananna_protein'], nutrition: stapleFromParts([{ key: 'Blueprint_Vanilla_Metabolic_Protein', quantity: 1 }]) },
+    { key: 'grams_65_black_lentils_dry', name: '365 Organic Black Lentils (65g dry)', serving: '65 g dry', aliases: ['black lentils dry', '365 lentils'], nutrition: nStaple(260, 20, 45, 2, 0, 14, 0, 0) },
+    { key: 'psyillium_husks', name: 'Whole Foods Organic Psyllium Husks', serving: '1 tbsp', aliases: ['psyllium husks', 'psyillium'], nutrition: nStaple(20, 0, 8, 0, 0, 7, 0, 0) },
+    { key: 'custom_sweet_grens_super_green_goddess', name: 'Sweetgreen Super Green Goddess with Olive Oil', serving: '1 salad', aliases: ['sweetgreen', 'green goddess', 'sweet_grens'], nutrition: nStaple(415, 11, 35, 26, 0, 0, 0, 0) },
+];
+
+/** @param {(string | undefined)[]} parts */
+function uniqueFoodName(parts) {
+    const seen = new Set();
+    const out = [];
+    for (const part of parts.filter(/** @returns {part is string} */ (part) => Boolean(part))) {
+        const words = String(part).split(/\s+/);
+        const kept = [];
+        for (const word of words) {
+            const key = word.toLowerCase().replace(/[^a-z0-9]+/g, '');
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            kept.push(word);
+        }
+        if (kept.length) out.push(kept.join(' '));
+    }
+    return out.join(' ');
+}
+
+/** @param {Recipe} recipe */
+function recipeYield(recipe) {
+    const scaleSteps = recipe.stepsByScale ? Object.values(recipe.stepsByScale).flat() : recipe.steps;
+    const hay = `${recipe.name} ${[...walkSteps(scaleSteps)].map((step) => step.text).join(' ')}`;
+    const makesBars = hay.match(/Makes (\d+)/i);
+    if (makesBars) {
+        const count = Number(makesBars[1]);
+        return { count, serving: /bar/i.test(recipe.name) ? '1 bar' : /patt/i.test(hay) ? '1 patty' : `1 of ${count}` };
+    }
+    const serves = hay.match(/Serves (\d+)/i);
+    if (serves) return { count: Number(serves[1]), serving: '1 serving' };
+    const batch = recipe.name.match(/\((\d+)\s*[x×]\)/i) || recipe.name.match(/×(\d+)/) || recipe.name.match(/\(x(\d+)\)/i);
+    if (batch) return { count: Number(batch[1]), serving: '1 serving' };
+    if (recipe.id === 'dill-dip') return { count: 1, serving: '1 batch' };
+    return { count: 1, serving: '1 serving' };
+}
+
+/** @param {NutritionTotals} totals @param {number} count */
+function scaleNutritionTotals(totals, count) {
+    if (!(count > 1)) return totals;
+    return mapTotals((key) => (totals[key] ?? 0) / count);
+}
+
+/** @returns {{ products: object[], recipes: object[], staples: object[] }} */
+export function trackerCatalog() {
+    /** @type {any[]} */
+    const products = [];
+    for (const [ingKey, factory] of Object.entries(i)) {
+        let ing;
+        try { ing = factory(1, u.unit); } catch { continue; }
+        const list = ing.products ?? [];
+        const add = (/** @type {string} */ key, /** @type {string} */ name, /** @type {NutritionLabel | undefined} */ label, /** @type {string[]} */ aliases, /** @type {string} */ brand) => {
+            const parsed = trackerFactsFromLabel(label);
+            if (parsed) products.push({ key, name: `${name} (${parsed.serving})`, serving: parsed.serving, kind: 'product', brand, aliases, ...parsed.nutrition });
+        };
+        const purchaseOnlyKeys = new Set(['almond', 'garlicClove', 'cumin', 'broccoli', 'cauliflower', 'shiitakeMushroom', 'gingerRoot', 'lime', 'appleCiderVinegar', 'brazilNut', 'pumpkinSeed', 'blackBean']);
+        if (list.length === 1 && !list[0].nutrition && ing.nutrition && purchaseOnlyKeys.has(ingKey)) {
+            const product = list[0];
+            add(
+                `product:${ingKey}`,
+                ing.name,
+                ing.nutrition,
+                [ingKey, ing.name, product.brand, product.variant].filter(/** @returns {alias is string} */ (alias) => Boolean(alias)),
+                product.brand || '',
+            );
+        } else if (list.length) {
+            list.forEach((product, index) => add(
+                `product:${ingKey}:${index}`,
+                uniqueFoodName([product.brand, product.variant, ing.name]),
+                product.nutrition || ing.nutrition,
+                [ingKey, ing.name, product.brand, product.variant].filter(/** @returns {alias is string} */ (alias) => Boolean(alias)),
+                product.brand || '',
+            ));
+            if (list.length === 1) {
+                const only = products[products.length - 1];
+                if (only?.key === `product:${ingKey}:0`) only.aliases = [...new Set([...(only.aliases ?? []), `product:${ingKey}`])];
+            }
+        } else add(`product:${ingKey}`, ing.name, ing.nutrition, [ingKey, ing.name], '');
+    }
+    const macadamia = products.find((food) => food.key === 'product:macadamiaBar:0');
+    if (macadamia) macadamia.aliases = [...new Set([...(macadamia.aliases ?? []), 'raspberry_bar', 'raspberry'])];
+    const psyllium = products.find((food) => food.key === 'product:psyllium:0');
+    if (psyllium) psyllium.aliases = [...new Set([...(psyllium.aliases ?? []), 'psyllium'])];
+    /** @type {object[]} */
+    const recipes = [];
+    for (const recipe of state.recipes.values()) {
+        if (recipe.hidden) continue;
+        try {
+            const computed = recipeNutrition(recipe);
+            const yielded = recipeYield(recipe);
+            const nutrition = computed.covered ? trackerNutrients(scaleNutritionTotals(computed.totals, yielded.count)) : null;
+            if (nutrition) recipes.push({ key: `recipe:${recipe.id}`, name: recipe.name, serving: yielded.serving, kind: 'recipe', aliases: [recipe.id, recipe.name], ...nutrition });
+        } catch { /* skip incomplete recipes */ }
+    }
+    const staples = TRACKER_STAPLES.map((food) => ({
+        key: food.key, name: food.name, serving: food.serving, kind: 'staple', aliases: food.aliases, ...trackerNutrients(food.nutrition),
+    }));
+    return { products, recipes, staples };
+}
+
+/** @returns {Record<string, any>} */
+export function trackerFoods() {
+    const catalog = trackerCatalog();
+    return Object.fromEntries([...catalog.staples, ...catalog.products, ...catalog.recipes].map((food) => [/** @type {any} */ (food).key, food]));
+}
+
+export function nutritionCatalog() {
+    const foods = Object.values(trackerFoods());
+    return {
+        urlTemplate: TRACKER_URL_TEMPLATE,
+        items: foods.map((food) => ({
+            key: food.key,
+            name: food.name,
+            type: food.kind,
+            serving: food.serving,
+            ...(food.brand && !food.name.includes(food.brand) ? { brand: food.brand } : {}),
+            ...((aliases) => (aliases.length ? { aliases } : {}))(/** @type {string[]} */ ([...new Set((food.aliases ?? []).filter((/** @type {string} */ alias) => alias && alias !== food.key && alias !== food.name && !food.name.toLowerCase().includes(String(alias).toLowerCase())))].slice(0, 4))),
+            calories: Math.round(food.calories.value),
+            protein: Math.round(food.protein.value * 10) / 10,
+            carbs: Math.round(food.carbs.value * 10) / 10,
+            fat: Math.round(food.total_fat.value * 10) / 10,
+        })),
+    };
+}
+
 // START APP
 if (typeof document !== 'undefined') {
-    document.addEventListener('DOMContentLoaded', bootstrap);
+    document.addEventListener('DOMContentLoaded', () => {
+        bootstrap();
+    });
 }
