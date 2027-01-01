@@ -140,14 +140,100 @@ test('WebMCP registration stores tools and stops on page hide', async () => {
     globalThis.window = previousWindow;
 });
 
+test('WebMCP prefers document.modelContext and falls back to navigator.modelContext', async () => {
+    const previousDocument = globalThis.document;
+    const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const defineNavigator = (value) => {
+        Object.defineProperty(globalThis, 'navigator', { configurable: true, writable: true, value });
+    };
+    try {
+        const fromDocument = [];
+        globalThis.document = {
+            modelContext: {
+                registerTool(tool) {
+                    fromDocument.push(tool.name);
+                    return Promise.resolve();
+                },
+            },
+        };
+        defineNavigator({
+            modelContext: {
+                registerTool(tool) {
+                    fromDocument.push(`nav:${tool.name}`);
+                    return Promise.resolve();
+                },
+            },
+        });
+        registerAgentTools([{ name: 'search-recipes' }]);
+        await Promise.resolve();
+        assert.deepEqual(fromDocument, ['search-recipes']);
+
+        const fromNavigator = [];
+        globalThis.document = {};
+        defineNavigator({
+            modelContext: {
+                registerTool(tool, options) {
+                    fromNavigator.push({ name: tool.name, aborted: options.signal.aborted });
+                    return Promise.resolve();
+                },
+            },
+        });
+        const stop = registerAgentTools([{ name: 'calculate-gallons' }]);
+        await Promise.resolve();
+        assert.deepEqual(fromNavigator, [{ name: 'calculate-gallons', aborted: false }]);
+        stop();
+
+        const continued = [];
+        globalThis.document = {
+            modelContext: {
+                registerTool(tool) {
+                    if (tool.name === 'throws') throw new Error('sync');
+                    if (tool.name === 'rejects') return Promise.reject(new Error('async'));
+                    continued.push(tool.name);
+                    return Promise.resolve();
+                },
+            },
+        };
+        registerAgentTools([{ name: 'throws' }, { name: 'rejects' }, { name: 'ok' }]);
+        await Promise.resolve();
+        assert.deepEqual(continued, ['ok']);
+    } finally {
+        globalThis.document = previousDocument;
+        Object.defineProperty(globalThis, 'navigator', navigatorDescriptor);
+    }
+});
+
 test('the app shell stays well formed and the old URL still redirects', () => {
     const main = readFileSync(resolve('main.html'), 'utf8');
     const redirect = readFileSync(resolve('dist/main.html'), 'utf8');
     assert.match(main, /<\/html>\s*$/);
-    assert.match(redirect, /location\.replace\('\.\.\/main\.html' \+ location\.search \+ location\.hash\)/);
+    assert.match(redirect, /src="\.\.\/src\/redirect-dist\.js"/);
+    assert.match(readFileSync(resolve('src/redirect-dist.js'), 'utf8'), /location\.replace\('\.\.\/main\.html' \+ location\.search \+ location\.hash\)/);
     assert.match(redirect, /http-equiv="refresh"/);
     assert.match(redirect, /href="\.\.\/main\.html"/);
 });
+
+test('shopping controls avoid common iOS Safari footguns', () => {
+    const main = readFileSync(resolve('main.html'), 'utf8');
+    const css = readFileSync(resolve('src/app.css'), 'utf8');
+    const js = readFileSync(resolve('src/file.js'), 'utf8');
+    assert.match(main, /width=device-width/);
+    assert.match(main, /viewport-fit=cover/);
+    assert.match(main, /initial-scale=1/);
+    assert.doesNotMatch(main, /user-scalable\s*=\s*no/);
+    assert.doesNotMatch(main, /maximum-scale\s*=\s*1/);
+    assert.match(css, /touch-action:\s*manipulation/);
+    assert.match(css, /safe-area-inset-bottom/);
+    assert.doesNotMatch(css, /(?<![\w-])100vh/);
+    assert.match(css, /\.shop-clear-btn[\s\S]*?font-size:\s*16px/);
+    assert.match(css, /\.pantry-toggle[\s\S]*?min-height:\s*44px/);
+    assert.match(css, /\.pantry-unmark/);
+    assert.match(css, /summary[\s\S]*touch-action:\s*manipulation/);
+    assert.match(js, /createElement\('details'\)|h\('details'/);
+    assert.match(js, /h\('summary'/);
+    assert.doesNotMatch(js, /shopping-item[\s\S]{0,200}mouseover/);
+});
+
 
 function fakeField({ valid }) {
     return {

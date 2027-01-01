@@ -18,19 +18,14 @@ button {
 button,
 a,
 input,
-select {
+select,
+summary {
     touch-action: manipulation;
 }
 
-/* Block pinch-zoom gestures page-wide (belt-and-suspenders alongside the viewport meta
-   tag's maximum-scale/user-scalable, which some iOS versions/accessibility settings can
-   partially override) - still allow normal scrolling in both directions. */
 html {
     color-scheme: dark;
-}
-html,
-body {
-    touch-action: pan-x pan-y;
+    scroll-padding-top: 72px;
 }
 
 body {
@@ -106,16 +101,9 @@ h2 {
     color: var(--fg);
 }
 
-.hidden-badge {
-    margin-left: 10px;
-    font-size: 12px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--muted);
-    border: 1px solid #555;
-    border-radius: 10px;
-    padding: 2px 8px;
-}
+.hidden-badge,.scale-badge{font-size:12px;color:var(--muted);border:1px solid #555;border-radius:10px;padding:2px 8px;white-space:nowrap;flex-shrink:0}
+.hidden-badge{text-transform:uppercase;letter-spacing:.05em}
+.recipe-btn.selected .scale-badge{color:#fff;border-color:#fff7}
 
 .panel.sound-check-btn {
     padding: 4px 8px;
@@ -148,6 +136,10 @@ h2 {
 
 .recipe-btn {
     flex: 1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
     font-size: 22px;
     padding: 18px 20px;
     text-align: left;
@@ -160,7 +152,6 @@ h2 {
 }
 
 .count-badge {
-    margin-left: 10px;
     font-size: 18px;
     font-weight: bold;
     background: rgb(255, 255, 255, 0.2);
@@ -169,13 +160,32 @@ h2 {
 }
 
 .count-minus-btn {
+    box-sizing: border-box;
+    flex: 0 0 52px;
+    width: 52px;
+    height: 52px;
+    min-width: 52px;
+    min-height: 52px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     font-size: 28px;
-    padding: 10px 16px;
+    padding: 0;
     background: #2a2a2a;
     border: 2px solid #444;
     border-radius: 12px;
     color: var(--fg);
     line-height: 1;
+}
+
+.select-trash-btn {
+    color: #ef4444;
+}
+.select-trash-btn svg {
+    display: block;
+    width: 24px;
+    height: 24px;
+    margin: auto;
 }
 
 .adhoc-remove-btn {
@@ -334,6 +344,20 @@ h2 {
 .actions .action-btn-prep {
     background: #b45309;
     color: white;
+}
+.actions .action-btn[data-testid="start-cooking"] {
+    background: #facc15;
+    color: #111111;
+    border: none;
+    font-size: 18px;
+    min-height: 44px;
+    min-width: 44px;
+    -webkit-appearance: none;
+    appearance: none;
+}
+.actions .action-btn[data-testid="start-cooking"]:focus-visible {
+    outline: 3px solid #ffffff;
+    outline-offset: 3px;
 }
 .actions .action-btn-plan {
     background: #0e7490;
@@ -862,10 +886,63 @@ details[open] > summary :is(.info-step-caret, .prep-info-caret)::before {
     width: 100%;
 }
 
+.shop-clear-btn,
+.pantry-toggle,
+.pantry-unmark {
+    min-height: 44px;
+    min-width: 44px;
+    font-size: 16px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid #555;
+    background: #2a2a2a;
+    color: var(--fg);
+}
+.shop-clear-btn {
+    margin: 0 0 12px;
+}
+.shop-clear-btn[hidden] {
+    display: none;
+}
+.pantry-toggle {
+    margin-top: 10px;
+}
+.pantry-staples {
+    margin: 16px 0;
+}
+.pantry-staples > summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 16px;
+}
+.pantry-staples > summary::before {
+    content: '▸';
+    margin-right: 8px;
+}
+.pantry-staples[open] > summary::before {
+    content: '▾';
+}
+.pantry-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 0;
+    border-top: 1px solid #2a2a2a;
+    font-size: 16px;
+}
+
 .start-over-btn {
     margin-top: 32px;
     font-size: 20px;
     padding: 16px 32px;
+}
+.start-over-btn.back-top {
+    margin-top: 0;
+    margin-bottom: 16px;
 }
 
 .empty {
@@ -881,190 +958,213 @@ details[open] > summary :is(.info-step-caret, .prep-info-caret)::before {
 
 .recipe-title-row {
     display: flex;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: 12px;
-    margin-bottom: 4px;
+    gap: 8px;
+    margin-bottom: 2px;
+    min-width: 0;
 }
 .recipe-title-row h2 {
     margin: 0;
     flex: 1;
+    min-width: 0;
+    font-size: 22px;
+    line-height: 1.2;
 }
-.recipe-title-row .copy-link-btn {
-    margin-left: auto;
+.recipe-title-row .nutrition-serving-controls {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
 }
-.cook-time-badge {
+.cook-scale-badge {
+    flex: 0 0 auto;
     font-size: 16px;
     color: var(--muted);
     white-space: nowrap;
 }
-.cook-time-banner {
+.cook-time-badge {
+    display: block;
     font-size: 16px;
     color: var(--muted);
-    border: 1px solid #333;
-    border-radius: 10px;
-    padding: 10px 16px;
-    margin-bottom: 16px;
-    text-align: center;
+    margin: 0 0 12px;
+    white-space: nowrap;
 }
-
 /* ── Nutrition screen ── */
 
-.panel.nutrition-total {
-    cursor: default;
-    border-color: #555;
-    background: #1a1a1a;
+#app.nutrition-screen {
+    max-inline-size: 46rem;
+    margin-inline: auto;
 }
 
-.nutrition-total-title {
-    font-size: 16px;
+.nutrition-table-wrap {
+    overflow-x: auto;
+    max-inline-size: 100%;
+    margin: 0 0 16px;
+}
+
+.nutrition-main-table,
+.nutrition-advanced-table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+}
+
+.nutrition-main-table caption,
+.nutrition-advanced-table caption {
+    text-align: left;
+    font-size: 14px;
     color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
     margin-bottom: 8px;
 }
 
-.nutrition-values {
-    font-size: 20px;
-    color: var(--fg);
+.nutrition-main-table th,
+.nutrition-main-table td,
+.nutrition-advanced-table th,
+.nutrition-advanced-table td {
+    padding: 8px 4px;
+    text-align: right;
+    vertical-align: top;
+    overflow-wrap: break-word;
 }
 
-.nutrition-coverage {
-    font-size: 14px;
+.nutrition-main-table th:first-child,
+.nutrition-main-table td:first-child,
+.nutrition-advanced-table th {
+    text-align: left;
+}
+
+.nutrition-main-table thead th {
+    font-size: 12px;
     color: var(--muted);
-    margin-top: 8px;
-}
-.nutrition-coverage.flagged {
-    color: #f59e0b;
+    font-weight: 600;
 }
 
-/* 30-day cost projection */
-.nutrition-monthly-cost {
-    font-size: 15px;
-    color: #6b9fcf;
-    margin-top: 6px;
+.nutrition-main-table th:first-child {
+    inline-size: 34%;
 }
 
-/* Partial-cost note - shown when some but not all ingredients have price data */
-.nutrition-cost-note {
-    font-size: 13px;
-    color: #f59e0b;
-    margin-top: 4px;
-    font-style: italic;
+.nutrition-total-row {
+    font-weight: 700;
+    border-bottom: 2px solid #555;
 }
 
-.panel.nutrition-recipe {
-    cursor: default;
-    padding: 0;
-}
-.nutrition-recipe-header {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 16px 20px 6px;
-    cursor: pointer;
-}
-.nutrition-caret {
-    color: var(--muted);
+.nutrition-item-row th {
+    font-weight: 600;
     font-size: 16px;
 }
-.nutrition-recipe-name {
-    font-size: 22px;
-    flex: 1;
-}
-.nutrition-recipe-sub {
-    font-size: 14px;
-    color: var(--muted);
-    text-align: right;
-    white-space: nowrap;
-}
-.panel.nutrition-recipe .nutrition-coverage {
-    padding: 0 20px 14px;
-    margin-top: 0;
+
+.nutrition-controls-row td {
+    text-align: left;
+    padding-top: 0;
+    padding-bottom: 12px;
+    border-bottom: 1px solid #2a2a2a;
 }
 
 .nutrition-serving-controls {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px;
 }
 .nutrition-serving-btn {
     font-size: 18px;
-    width: 32px;
-    height: 32px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
     border-radius: 8px;
     border: 1px solid #555;
     background: #2a2a2a;
     color: var(--fg);
     line-height: 1;
     padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
 }
 .nutrition-serving-btn:hover {
     background: #3a3a3a;
     border-color: var(--muted);
 }
+.nutrition-serving-btn[aria-disabled="true"],
+.nutrition-serving-btn.is-disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+.nutrition-serving-btn svg {
+    display: block;
+    width: 20px;
+    height: 20px;
+    pointer-events: none;
+}
+.nutrition-trash-btn {
+    color: #ef4444;
+    border-color: #ef4444;
+}
+.nutrition-trash-btn:hover {
+    background: #3a1f1f;
+    border-color: #f87171;
+    color: #f87171;
+}
 .nutrition-serving-count {
     font-size: 14px;
     color: #aaa;
-    min-width: 28px;
+    min-width: 36px;
     text-align: center;
 }
-
-.nutrition-bulk-actions {
-    display: flex;
-    gap: 8px;
-    margin: 0 0 14px;
-}
-.nutrition-bulk-btn {
-    font-size: 13px;
-    padding: 6px 12px;
-    border-radius: 8px;
-    border: 1px solid #555;
-    background: #2a2a2a;
-    color: #aaa;
-}
-.nutrition-bulk-btn:hover {
-    background: #3a3a3a;
-    border-color: var(--muted);
-    color: var(--fg);
-}
-
-/* ── Bundles ── */
-.bundle-row {
-    margin: 6px 0;
-}
-.bundle-btn {
-    width: 100%;
-    text-align: left;
-    font-size: 20px;
-    padding: 16px 20px;
+.nutrition-advanced {
+    margin: 0 0 16px;
+    border: 1px solid #333;
     border-radius: 12px;
-    border: 2px solid #2d5a8a;
-    background: #0f2a45;
-    color: var(--fg);
+    padding: 8px 12px 12px;
+    background: #1a1a1a;
+}
+.nutrition-advanced summary {
+    cursor: pointer;
+    min-block-size: 44px;
     display: flex;
-    flex-direction: column;
-    gap: 4px;
+    align-items: center;
+    font-size: 18px;
 }
-.bundle-btn:hover {
-    background: #163556;
-    border-color: #4a8ac4;
+.nutrition-advanced-table {
+    margin-top: 8px;
 }
-.bundle-sub {
-    font-size: 13px;
-    color: #6b9fcf;
-    font-weight: normal;
+.nutrition-food-advanced,
+.nutrition-cost-note,
+.nutrition-coverage,
+.nutrition-unknown {
+    font-size: 14px;
+    color: var(--muted);
+    margin: 8px 0 0;
+}
+.nutrition-coverage.flagged,
+.nutrition-unknown {
+    color: #f59e0b;
+}
+.nutrition-url-choice {
+    background: #1a1a1a;
+    border: 1px solid #7c3aed;
+    border-radius: 12px;
+    padding: 12px;
+    margin-bottom: 12px;
+}
+.nutrition-url-choice button {
+    min-block-size: 44px;
+    margin-inline-end: 8px;
+    padding: 8px 12px;
 }
 
-.nutrition-ingredients {
-    border-top: 1px solid #333;
-    padding: 6px 20px 14px;
-    display: flex;
-    flex-direction: column;
-}
-.nutrition-ingredients.collapsed {
-    display: none;
+.nutrition-add h2 {
+    font-size: 20px;
+    margin: 8px 0;
 }
 
+.nutrition-recipe {
+    margin-top: 12px;
+}
+.nutrition-recipe h2 {
+    font-size: 16px;
+    margin: 0 0 6px;
+}
 .nutrition-ingredient-row {
     display: flex;
     flex-wrap: wrap;
@@ -1075,9 +1175,6 @@ details[open] > summary :is(.info-step-caret, .prep-info-caret)::before {
     padding: 8px 0;
     border-bottom: 1px solid #222;
 }
-.nutrition-ingredient-row:last-child {
-    border-bottom: none;
-}
 .nutrition-ingredient-name {
     color: var(--fg);
 }
@@ -1085,200 +1182,38 @@ details[open] > summary :is(.info-step-caret, .prep-info-caret)::before {
     color: var(--muted);
     text-align: right;
 }
-
 .nutrition-flag {
     color: #f59e0b;
     font-size: 13px;
-    background: rgb(245, 158, 11, 0.12);
-    border: 1px solid rgb(245, 158, 11, 0.3);
-    border-radius: 16px;
-    padding: 2px 10px;
-    white-space: nowrap;
 }
-
-.nutrition-flag-reason {
-    flex-basis: 100%;
-    font-size: 13px;
-    color: #d97706;
-    font-style: italic;
-    margin-top: 2px;
-}
-
-/* Cost flag - shown on a row where nutrition is ok but price is missing/uncomputable */
-.nutrition-cost-flag {
-    flex-basis: 100%;
-    font-size: 12px;
-    color: #f59e0b;
-    font-style: italic;
-    margin-top: 1px;
-    opacity: 0.8;
-}
-
+.nutrition-flag-reason,
+.nutrition-cost-flag,
 .nutrition-provenance {
     flex-basis: 100%;
     font-size: 12px;
-    color: #666;
-    font-style: italic;
-    margin-top: 2px;
-}
-.nutrition-recipe-eaten {
-    border-color: var(--ok);
-}
-.nutrition-recipe-eaten .nutrition-recipe-name {
-    color: var(--ok);
-}
-.nutrition-recipe-excluded {
-    opacity: 0.5;
-}
-.nutrition-eaten-btn {
-    background: none;
-    border: 1px solid #555;
-    color: var(--muted);
-    border-radius: 50%;
-    width: 26px;
-    height: 26px;
-    font-size: 13px;
-    flex-shrink: 0;
-    padding: 0;
-    line-height: 1;
-}
-.nutrition-eaten-btn:hover {
-    border-color: var(--ok);
-    color: var(--ok);
-}
-.nutrition-recipe-eaten .nutrition-eaten-btn {
-    background: var(--ok);
-    border-color: var(--ok);
-    color: white;
+    color: #888;
 }
 .nutrition-ingredient-toggle {
     background: none;
     border: 1px solid #444;
     color: #666;
     border-radius: 4px;
-    width: 20px;
-    height: 20px;
-    font-size: 13px;
+    width: 44px;
+    height: 44px;
+    font-size: 16px;
     flex-shrink: 0;
     padding: 0;
-    line-height: 1;
-    margin-right: 6px;
 }
-.nutrition-ingredient-toggle:hover {
-    border-color: #aaa;
-    color: var(--fg);
+.nutrition-ingredient-toggle svg {
+    display: block;
+    margin: auto;
+    width: 20px;
+    height: 20px;
 }
 .nutrition-ingredient-excluded {
     opacity: 0.4;
 }
 
-/* ── Macro targets panel ── */
-
-.panel.macro-targets {
-    cursor: default;
-    border-color: #3b3b3b;
-    background: #161616;
-}
-
-.macro-targets-title {
-    font-size: 14px;
-    color: #666;
-    text-transform: uppercase;
-    letter-spacing: 0.07em;
-    margin-bottom: 10px;
-}
-
-.macro-row {
-    display: grid;
-    grid-template-columns: 80px 1fr 1fr 1fr;
-    gap: 8px;
-    align-items: center;
-    padding: 7px 0;
-    border-bottom: 1px solid #222;
-}
-.macro-row:last-child {
-    border-bottom: none;
-}
-
-.macro-header span {
-    font-size: 12px;
-    color: #555;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-}
-
-.macro-label {
-    font-size: 17px;
-    color: var(--fg);
-}
-
-.macro-target-wrap {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-}
-
-.macro-target-input {
-    width: 72px;
-    background: #252525;
-    border: 1px solid #555;
-    border-radius: 8px;
-    color: var(--fg);
-    font-size: 15px;
-    padding: 4px 8px;
-}
-.macro-target-input:focus {
-    outline: none;
-    border-color: #60a5fa;
-    background: #1e2a3a;
-}
-
-.macro-unit-label {
-    font-size: 13px;
-    color: #666;
-}
-
-.macro-actual {
-    font-size: 16px;
-    color: #aaa;
-}
-
-.macro-remaining {
-    font-size: 16px;
-    color: #aaa;
-}
-.macro-remaining.met {
-    color: var(--ok);
-    font-weight: bold;
-}
-.macro-remaining.over {
-    color: #ef4444;
-    font-weight: bold;
-}
-
-.macro-row-indent {
-    border-bottom: none;
-    padding: 3px 0;
-}
-.macro-label-sub {
-    font-size: 14px;
-    color: var(--muted);
-    padding-left: 12px;
-}
-
-/* ── Recipe suggestions ── */
-.panel.nutrition-suggestions {
-    cursor: default;
-    border-color: #2d4a2d;
-    background: #0f1f0f;
-}
-.nutrition-suggestions-title {
-    font-size: 14px;
-    color: #4a8c4a;
-    text-transform: uppercase;
-    letter-spacing: 0.07em;
-    margin-bottom: 12px;
-}
 .suggestion-row {
     display: flex;
     align-items: center;
@@ -1310,7 +1245,7 @@ details[open] > summary :is(.info-step-caret, .prep-info-caret)::before {
     border: 1px solid var(--ok);
     background: transparent;
     color: var(--ok);
-    white-space: nowrap;
+    white-space: normal;
 }
 .suggestion-add-btn:hover {
     background: #1a5c2a;
@@ -1356,23 +1291,6 @@ details[open] > summary :is(.info-step-caret, .prep-info-caret)::before {
         padding-bottom: 180px;
     }
 
-    /* Macro targets: tighter grid */
-    .macro-row {
-        grid-template-columns: 65px 70px 1fr 1fr;
-        gap: 4px;
-    }
-    .macro-label {
-        font-size: 14px;
-    }
-    .macro-target-input {
-        width: 58px;
-        font-size: 13px;
-    }
-    .macro-actual,
-    .macro-remaining {
-        font-size: 13px;
-    }
-
     .inventory-have-input {
         width: 58px;
         font-size: 14px;
@@ -1382,22 +1300,229 @@ details[open] > summary :is(.info-step-caret, .prep-info-caret)::before {
         font-size: 13px;
     }
 
-    /* Nutrition header: allow sub to wrap below the name row */
-    .nutrition-recipe-header {
-        flex-wrap: wrap;
-    }
-    .nutrition-recipe-sub {
-        white-space: normal;
-        flex-basis: 100%;
-        text-align: left;
-        padding-left: 26px;
-    }
-    .nutrition-recipe-name {
-        font-size: 18px;
-    }
-
     .panel {
         font-size: 18px;
         padding: 14px;
     }
 }
+
+/* ── Cooking-mode aids ── */
+.cook-top-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 0 12px;
+    min-width: 0;
+}
+.cook-top-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-inline-start: auto;
+    flex: 0 0 auto;
+}
+.cook-top-bar .start-over-btn.back-top,
+.cook-undo,
+.cook-more-btn {
+    margin: 0;
+    min-block-size: 44px;
+    min-inline-size: 44px;
+    height: 44px;
+    padding: 0 14px;
+    font-size: 16px;
+    line-height: 1;
+    border-radius: 12px;
+    border: 2px solid #444;
+    background: #222;
+    color: var(--fg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+}
+.cook-undo {
+    font-size: 16px;
+    min-block-size: 44px;
+    min-inline-size: 44px;
+}
+.cook-undo:disabled {
+    color: #777;
+    border-color: #333;
+    background: #1a1a1a;
+    cursor: default;
+}
+.cook-more {
+    position: relative;
+}
+.cook-more-btn {
+    width: 44px;
+    padding: 0;
+    cursor: pointer;
+    list-style: none;
+}
+.cook-more-btn::-webkit-details-marker {
+    display: none;
+}
+.cook-more-menu {
+    position: absolute;
+    inset-inline-end: 0;
+    top: calc(100% + 6px);
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    box-sizing: border-box;
+    inline-size: min(20rem, calc(100vw - 24px));
+    min-inline-size: 11rem;
+    padding: 8px;
+    background: #1a1a1a;
+    border: 1px solid #444;
+    border-radius: 12px;
+}
+.cook-more-menu .sound-check-btn,
+.cook-more-menu .copy-link-btn,
+.cook-more-item {
+    width: 100%;
+    min-block-size: 44px;
+    min-inline-size: 44px;
+    font-size: 16px;
+    text-align: left;
+    justify-content: flex-start;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid #444;
+    background: #222;
+    color: var(--fg);
+}
+.cook-bottom-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 8px;
+    margin-top: 32px;
+    min-width: 0;
+}
+.cook-bottom-bar .start-over-btn {
+    margin-top: 0;
+    flex: 1 1 0;
+    min-block-size: 44px;
+    font-size: 16px;
+    padding: 10px 12px;
+}
+.cook-log-btn {
+    flex: 1 1 0;
+    min-block-size: 44px;
+    min-inline-size: 44px;
+    font-size: 16px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 2px solid var(--ok);
+    background: transparent;
+    color: var(--ok);
+    white-space: nowrap;
+}
+.cook-log-btn:hover {
+    background: #1a5c2a;
+    color: var(--fg);
+}
+.panel[hidden] { display: none; }
+
+/* Keep swapping controls the same size in every state. */
+.nutrition-serving-btn {
+    box-sizing: border-box;
+    flex: 0 0 44px;
+}
+.nutrition-ingredient-toggle {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+.show-hidden-toggle {
+    box-sizing: border-box;
+    width: 210px;
+    max-width: 100%;
+    min-height: 44px;
+    text-align: center;
+}
+.copy-link-btn:not(.cook-more-item) {
+    box-sizing: border-box;
+    flex: 0 0 84px;
+    width: 84px;
+    height: 52px;
+    padding: 4px;
+    font-size: 16px;
+    line-height: 1.1;
+    text-align: center;
+}
+.copy-link-btn.cook-more-item {
+    box-sizing: border-box;
+}
+
+:is(.info-step-caret, .prep-info-caret),
+.pantry-staples > summary::before {
+    display: inline-block;
+    flex: none;
+    width: 12px;
+    text-align: center;
+}
+
+/* One body size for all Cook-mode content and controls; headings keep their hierarchy. */
+#app.cook-screen,
+#app.cook-screen *:not(h1, h2),
+#app.cook-screen *::before,
+#app.cook-screen *::after {
+    font-size: 18px;
+}
+
+.cook-restart-dialog { box-sizing: border-box; width: min(26rem, calc(100vw - 32px)); padding: 20px; border: 1px solid #555; border-radius: 12px; background: #222; color: var(--fg); }
+.cook-restart-dialog::backdrop { background: rgb(0, 0, 0, 0.65); }
+.cook-restart-actions { display: flex; gap: 10px; }
+.cook-restart-btn { box-sizing: border-box; flex: 1 1 0; min-height: 44px; padding: 8px 12px; border: 1px solid #555; border-radius: 8px; background: #333; color: var(--fg); font-size: 18px; }
+.cook-restart-confirm { background: #7f1d1d; border-color: #ef4444; }
+.cook-section { margin-block: 20px; }
+.cook-section > h2 { margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1px solid #555; }
+.cook-section-recipe { margin: 12px 0 8px; }
+.cook-section [hidden] { display: none; }
+.cook-section-empty, .cook-timers-hint { margin: 0 0 10px; color: #aaa; }
+#app.cook-screen .cook-section-future .panel { opacity: 0.5; cursor: default; box-shadow: none; border-style: dashed; }
+#app.cook-screen .cook-section-future .panel, #app.cook-screen .cook-section-future .panel * { pointer-events: none; }
+.cook-section { box-sizing: border-box; height: 360px; overflow-y: auto; padding: 12px; border: 1px solid #555; border-radius: 12px; }
+.cook-section-next.cook-all-done { background: #14532d; border-color: #22c55e; }
+.cook-all-done .cook-section-empty { color: #fff; }
+.cook-screen .recipe-title-row { min-height: 44px; }
+.cook-screen .recipe-title-row > :is(.nutrition-serving-controls, .cook-scale-badge, .cook-scale-space) { flex: 0 0 136px; text-align: right; }
+#app.cook-screen .recipe-title-row > h2 { font-size: 18px; font-weight: bold; line-height: 1.333333; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; min-width: 0; }
+#app.cook-screen .cook-time-badge { display: block; box-sizing: border-box; height: 20px; line-height: 20px; font-size: 14px; color: #a3a3a3; font-variant-numeric: tabular-nums; white-space: nowrap; margin: 0 0 12px; }
+@media (max-width: 340px) { #app.cook-screen .cook-time-badge { font-size: 12px; } }
+#app.cook-screen .info-step[hidden] { display: none; }
+.timer-times { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 8px 4px; margin-bottom: 10px; border-radius: 8px; background: #111; color: #fff; text-align: center; font-variant-numeric: tabular-nums; }
+.timer-time-column { display: flex; flex-direction: column; min-width: 0; }
+.timer-time-column + .timer-time-column { border-left: 1px solid #555; }
+#app.cook-screen .timer-time-label { font-size: 13px; line-height: 16px; color: #ddd; font-weight: 400; }
+#app.cook-screen .timer-time-value { font-size: 28px; line-height: 34px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#app.cook-screen [data-testid="timer-left"] { color: #facc15; }
+#app.cook-screen .timer-card-text { font-size: 18px; font-weight: 400; overflow-wrap: anywhere; }
+#app.cook-screen .panel.timer { padding: 12px; }
+@media (max-width: 340px) { #app.cook-screen .timer-time-value { font-size: 22px; } }
+
+.cook-section.cook-collapsible { padding-block: 8px; }
+.cook-collapsible > h2 { margin: 0; padding: 0; border: 0; line-height: 44px; }
+#app.cook-screen .cook-section-toggle { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: 44px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 18px; font-weight: bold; text-align: left; white-space: nowrap; font-variant-numeric: tabular-nums; cursor: pointer; }
+.cook-section-caret::after { content: '▸'; }
+.cook-section-toggle[aria-expanded="true"] .cook-section-caret::after { content: '▾'; }
+.cook-section.cook-collapsible.is-collapsed { height: 62px; overflow: hidden; }
+.cook-collapsible.is-collapsed > :not(h2) { display: none; }
+.cook-collapsible > :not(h2):nth-child(2) { margin-top: 10px; }
+#app.cook-screen .cook-section-completed .panel { cursor: default; }
+
+.cook-feedback { cursor: default; }
+#app.cook-screen .cook-feedback-group + .cook-feedback-group { margin-top: 12px; }
+.cook-feedback-options { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 6px; }
+#app.cook-screen .cook-feedback-option { box-sizing: border-box; width: 100%; min-height: 48px; padding: 6px 2px; border: 2px solid #666; border-radius: 10px; background: #222; color: #fff; font-size: 18px; cursor: pointer; }
+#app.cook-screen .cook-feedback-option[aria-pressed="true"] { background: #facc15; border-color: #facc15; color: #111; }
+.info-step-header:has(.cook-feedback-last) { flex-wrap: wrap; }
+#app.cook-screen .cook-feedback-last { flex: 0 0 100%; font-size: 14px; text-transform: none; letter-spacing: normal; color: #a3a3a3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#app.cook-screen .cook-feedback-title { font-weight: bold; margin-bottom: 8px; }
+#app.cook-screen .panel.cook-feedback { padding-inline: 8px; }
